@@ -23,10 +23,11 @@ export function enrollmentOpeningTime(value) {
 }
 
 async function readTask(page, taskId) {
-  return page.evaluate(({ taskId, advantageSelector }) => {
+  return page.evaluate(({ taskId, advantageSelector, priceSelector }) => {
     const text = document.body.innerText;
     const range = text.match(/一口价范围\s*[￥¥]\s*([\d,.]+)\s*[-–—~～至]\s*[￥¥]?\s*([\d,.]+)/);
     const status = document.querySelector('.status-text')?.innerText.trim() ?? '';
+    const disabledPrice = document.querySelector(`${priceSelector}[disabled]`)?.value?.trim();
     return {
       account: document.querySelector('.user-name')?.innerText.trim(),
       title: document.querySelector('.demand-title .demand-name')?.innerText.trim(),
@@ -41,10 +42,18 @@ async function readTask(page, taskId) {
         button.getClientRects().length && button.innerText.trim() === '预热中'),
       enrolled: status.includes('已报名') || text.includes('取消报名') && text.includes('查看报名信息') ||
         text.includes('达人报价') && text.includes('请制作视频，交付截止时间'),
-      price: Number(text.match(/(?:我的报价|报名报价|达人报价|报名价格)\s*[：:]?\s*[￥¥]?\s*(\d+(?:\.\d+)?)(?!\d)/)?.[1]) || null,
+      hasSubmittedWork: Boolean(document.querySelector('.video-list .video-info')) ||
+        /^(?:客户确认中|结果公示中|视频审核中|平台审核中|审核通过|待客户审核|作品审核中|作品已提交|已完成|已结算|已结束)$/.test(status),
+      recruitmentClosed: /招募已结束|报名已截止|已过达人招募时间|任务已结束|任务已终止|任务已取消/.test(text),
+      hasApplyButton: [...document.querySelectorAll('button, [role="button"]')].some(button =>
+        button.getClientRects().length && button.innerText.trim() === '我要报名'),
+      price: Number(
+        text.match(/(?:我的报价|报名报价|达人报价|报名价格)\s*[：:]?\s*[￥¥]?\s*(\d+(?:\.\d+)?)(?!\d)/)?.[1] ??
+        disabledPrice
+      ) || null,
       formOpen: Boolean(document.querySelector(advantageSelector)?.getClientRects().length),
     };
-  }, { taskId, advantageSelector: fields.advantage });
+  }, { taskId, advantageSelector: fields.advantage, priceSelector: fields.price });
 }
 
 async function confirmExistingContact(page) {
@@ -92,7 +101,11 @@ export async function applyAsCreator({ taskId, category = '抛光', creator, sub
         match_spu_type: '1',
         front_source: 'pc_task_center',
       });
-      await page.goto(url.href);
+      try {
+        await page.goto(url.href);
+      } catch (error) {
+        if (!/goto timed out.*waiting for load/i.test(error?.message ?? '')) throw error;
+      }
     }
 
     await page.waitForSelector('.demand-title .demand-name', { state: 'visible' });
@@ -116,14 +129,28 @@ export async function applyAsCreator({ taskId, category = '抛光', creator, sub
         const details = (await page.snapshot({ scope: 'full_page' })).includes('查看报名信息');
         if (details) {
           await page.click('text="查看报名信息"', { label: '回读实际报名价格' });
+          if (typeof page.waitForFunction === 'function') {
+            await page.waitForFunction(selector => {
+              const input = document.querySelector(`${selector}[disabled]`);
+              return Boolean(input?.value || /(?:我的报价|报名报价|达人报价|报名价格)\s*[：:]?\s*[￥¥]?\s*\d+/.test(document.body.innerText));
+            }, fields.price, { timeout: 5000 }).catch(() => {});
+          }
           price = (await readTask(page, taskId)).price;
         }
       }
       return { ...result, outcome: 'already-applied', status: current.status || '已报名', price };
     }
-    if (verifyOnly) return { ...result, outcome: 'unverified', status: '待核实' };
     if (current.preheating) {
       return { ...result, outcome: 'preheating', status: '预热中', opensAt: enrollmentOpeningTime(current.openingTime) };
+    }
+    if (verifyOnly) return { ...result, outcome: 'unverified', status: '待核实' };
+    if (!current.formOpen && !current.hasApplyButton) {
+      if (current.hasSubmittedWork) {
+        throw new Error('当前达人在该星图任务下已有进行中或已提交作品，请核对是否重复使用任务 ID');
+      }
+      if (current.recruitmentClosed) {
+        throw new Error('平台提示已过达人招募时间，无法报名');
+      }
     }
 
     const [minimum, maximum] = current.priceRange ?? [];

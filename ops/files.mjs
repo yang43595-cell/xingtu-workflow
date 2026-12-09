@@ -14,6 +14,10 @@ export const runtimeFiles = [
   '.agents/skills/xingtu-prepare-video/SKILL.md',
   '.agents/skills/xingtu-prepare-video/scripts/editor.mjs',
   '.agents/skills/xingtu-prepare-video/scripts/source.mjs',
+  '.agents/skills/xingtu-reupload-video/SKILL.md',
+  '.agents/skills/xingtu-reupload-video/scripts/reupload.mjs',
+  '.agents/skills/xingtu-reupload-video/scripts/transcode.mjs',
+  '.agents/skills/xingtu-reupload-video/scripts/ego-reupload-worker.mjs',
 ];
 
 export const packageFiles = [
@@ -21,5 +25,5 @@ export const packageFiles = [
   'package.json', 'deploy-sheet-trigger.mjs', 'sheet-trigger.rules.json',
   'config/machine.example.json', 'config/categories.example.json',
   'README.md', '迁移与维护.md', '.gitignore', 'fill-xingtu.mjs',
-  'eye-source-correction.test.mjs', 'ops-config.test.mjs', 'sheet-trigger.test.mjs', 'workflow.test.mjs',
+  'eye-source-correction.test.mjs', 'historical-faults.test.mjs', 'ops-config.test.mjs', 'reupload.test.mjs', 'sheet-trigger.test.mjs', 'workflow.test.mjs',
 ];

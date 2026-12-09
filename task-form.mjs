@@ -1,3 +1,4 @@
+import { ensureCustomerSession, hasPath, taskListPath, xingtuOrigin } from './browser.mjs';
 import { categoryOf, categoryTaskTitle, templateFor } from './category.mjs';
 import { readRegistration } from './registration.mjs';
 
@@ -177,13 +178,57 @@ export async function prepareTaskForm(task, options = {}) {
     fail(`报名日历未能定位日期：${date}`);
   }
   try {
-    await page.goto('https://www.xingtu.cn/ad/creator/user/task/management');
     const search = 'input[placeholder="请输入任务ID/名称"]';
-    await page.waitForSelector(search);
-    await page.fill(search, template.templateId);
-    await page.press(search, 'Enter');
-    await page.waitForFunction(name => document.body.innerText.includes(name), template.templateName);
-    await page.click('text=再来一单');
+    const canReuseLoadedList = Boolean(o.alreadyOnTaskList && (typeof page.url !== 'function' ||
+      hasPath(await page.url(), xingtuOrigin, taskListPath)));
+    if (canReuseLoadedList) {
+      await page.fill(search, '');
+    } else {
+      try {
+        await page.goto('https://www.xingtu.cn/ad/creator/user/task/management');
+      } catch (error) {
+        if (!/goto timed out.*waiting for load/i.test(error?.message ?? '')) throw error;
+      }
+      await ensureCustomerSession(page, 'https://www.xingtu.cn/ad/creator/user/task/management');
+      await page.waitForSelector(search, { state: 'visible', timeout: 15000 });
+      await page.waitForFunction(() => /任务ID\s*[：:]\s*\d+|暂无任务/.test(document.body.textContent || document.body.innerText), undefined, { timeout: 15000 });
+      if (await page.evaluate(() => {
+        const text = document.body?.innerText ?? '';
+        return text.includes('权限不足，请切换身份') || text.includes('尚未完成全部资质认证');
+      })) {
+        await ensureCustomerSession(page, 'https://www.xingtu.cn/ad/creator/user/task/management');
+        await page.waitForSelector(search, { state: 'visible', timeout: 15000 });
+        await page.waitForFunction(() => /任务ID\s*[：:]\s*\d+|暂无任务/.test(document.body.textContent || document.body.innerText), undefined, { timeout: 15000 });
+      }
+    }
+    let foundTemplate = false;
+    for (let searchAttempt = 0; searchAttempt < 2 && !foundTemplate; searchAttempt++) {
+      if (searchAttempt > 0) await page.fill(search, '');
+      await page.fill(search, template.templateId);
+      await page.press(search, 'Enter');
+      if (typeof page.evaluate === 'function') {
+        await page.evaluate(() => {
+          const input = document.querySelector('input[placeholder="请输入任务ID/名称"]');
+          input?.parentElement?.querySelector('.i-icon-xt-icon-search-plus')?.click();
+        });
+      }
+      try {
+        await page.waitForFunction(name => (document.body.textContent || document.body.innerText).includes(name), template.templateName, { timeout: 12000 });
+        foundTemplate = true;
+      } catch (error) {
+        if (searchAttempt === 1 || !/timed out/i.test(error.message)) throw error;
+      }
+    }
+    const clickedClone = typeof page.evaluate === 'function' && await page.evaluate(name => {
+      const fixedRows = [...document.querySelectorAll('.el-table__fixed-right tr.el-table__row, .el-table__body-wrapper tr.el-table__row')];
+      const btns = fixedRows.flatMap(tr => [...tr.querySelectorAll('button')].filter(b => b.textContent?.trim() === '再来一单' && b.getClientRects().length > 0));
+      if (btns.length >= 1) {
+        btns[0].click();
+        return true;
+      }
+      return Boolean(name && false);
+    }, template.templateName);
+    if (!clickedClone) await page.click('text=再来一单');
     await page.waitForURL('**/recruit-form**');
     await page.waitForSelector('input[placeholder="请输入本次预算金额，仅支持输入整数"]');
     const templateNotes = await page.evaluate(() => [...document.querySelectorAll('textarea')].map(field => field.value));

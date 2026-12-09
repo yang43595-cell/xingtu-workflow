@@ -52,6 +52,7 @@ export function templateFor(entry) {
 
 export function categoryTaskTitle(entry) {
   const category = categoryOf(entry);
-  const name = entry.name.trim();
+  const name = (entry.name ?? '').trim();
+  if (!name) return `${category}-${String(entry.videoId ?? '').trim()}`;
   return name.startsWith(category + '-') ? name : `${category}-${name}`;
 }

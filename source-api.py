@@ -2,6 +2,7 @@
 import json
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import urllib.parse
@@ -20,13 +21,15 @@ def resolve_video_metadata(video_id, expected_name, allow_eye_correction):
     client = RedMagicOpenAPIClient()
     page = client.get_video_page(videoIds=[int(video_id)], pageNum=1, pageSize=5)
     matches = [row for row in page.get("list", []) if str(row.get("videoId")) == video_id]
+    if len(matches) == 0:
+        raise ValueError(f"红魔方按成片 ID 未返回唯一匹配：查无成片ID {video_id}")
     if len(matches) != 1:
-        raise ValueError("红魔方按成片 ID 未返回唯一匹配")
+        raise ValueError(f"红魔方按成片 ID 未返回唯一匹配：成片ID {video_id} 返回 {len(matches)} 条")
     name = matches[0].get("videoName")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("红魔方未返回完整成片名称")
     if not allow_eye_correction and normalized_name(name) != normalized_name(expected_name):
-        raise ValueError("红魔方成片名称与飞书登记不一致")
+        raise ValueError(f"红魔方成片名称与飞书登记不一致：ID {video_id} 对应「{name.strip()}」")
 
     media_path = client.get_video_interaction(int(video_id)).get("videoUrl", "")
     if not isinstance(media_path, str) or not re.fullmatch(
@@ -122,11 +125,41 @@ def download_verified_url(video_id, encoded_url, extension, expected_bytes, dire
     return stream_to_directory(opener, encoded_url, extension, int(expected_bytes), video_id, directory)
 
 
+def resolve_video_by_name(expected_name, max_pages=15):
+    target = normalized_name(expected_name)
+    if not target:
+        raise ValueError("红魔方按名称查询缺少成片名称")
+    client = RedMagicOpenAPIClient()
+    found = {}
+    for page_num in range(1, max_pages + 1):
+        page = client.get_video_page(pageNum=page_num, pageSize=100)
+        items = page.get("list", [])
+        if not items:
+            break
+        for row in items:
+            vid = row.get("videoId")
+            name = row.get("videoName")
+            if vid is not None and isinstance(name, str) and normalized_name(name) == target:
+                found[str(vid)] = name.strip()
+        if len(items) < 100:
+            break
+    if len(found) != 1:
+        raise ValueError(f"红魔方按名称未找到唯一成片（命中 {len(found)} 条）")
+    vid, name = next(iter(found.items()))
+    return {"videoId": vid, "redMagicName": name}
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
     try:
         if len(sys.argv) >= 2 and sys.argv[1] == "--verify-only":
             video_id, expected_name, allow_eye_correction = sys.argv[2:]
             result = verify_original(video_id, expected_name, allow_eye_correction == "1")
+        elif len(sys.argv) >= 2 and sys.argv[1] == "--resolve-by-name":
+            expected_name = sys.argv[2]
+            max_pages = int(sys.argv[3]) if len(sys.argv) >= 4 else 15
+            result = resolve_video_by_name(expected_name, max_pages)
         elif len(sys.argv) >= 2 and sys.argv[1] == "--download-url":
             video_id, encoded_url, extension, expected_bytes, destination = sys.argv[2:]
             result = download_verified_url(video_id, encoded_url, extension, expected_bytes, Path(destination))

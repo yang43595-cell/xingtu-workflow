@@ -8,7 +8,7 @@ import { accountFor, categoryOf, categoryTaskTitle, templateFor } from './catego
 import { creatorOrderSpaceFor, customerOrderSpaceFor } from './browser.mjs';
 import {
   correctEyeSourceName, correctEyeSourceNameAsync, findSameRegistration,
-  isPostedPublicationStatus, isPublicationReviewStatus, isRejectedPublicationStatus, originalSheet, readRegistration, readRegistrationAsync,
+  isPostedPublicationStatus, isPublicationReviewStatus, isRejectedPublicationStatus, isTriggerSheet, originalSheet, readRegistration, readRegistrationAsync,
   readVideoTitles, readVideoTitlesAsync, registrationName,
   setPendingPublication, setPendingPublicationAsync,
   setRejectedPublication, setRejectedPublicationAsync,
@@ -124,20 +124,21 @@ export function readPublicationReceipts(directory = stateDirectory) {
 }
 
 export function correctedEyeIdentity(identity, directory = stateDirectory) {
-  if (identity?.sheetId !== sheets.眼膜 || identity.category !== '眼膜') return null;
+  const sheetId = identity?.sheetId ?? originalSheet;
+  if (!isTriggerSheet(sheetId)) return null;
   const state = readOrderPageRecords(directory);
   const matches = [...(state.inProgress ?? []), ...(state.completed ?? [])].filter(record => {
     const item = record.identity;
     const changes = [...(record.nameCorrections ?? []), ...(record.nameCorrectionPending ? [record.nameCorrectionPending] : [])];
-    return item.sheetId === identity.sheetId && item.sequence === identity.sequence &&
+    return (item.sheetId ?? originalSheet) === sheetId && item.sequence === identity.sequence &&
       item.videoId === identity.videoId && item.category === identity.category &&
       item.publicationMode === identity.publicationMode && item.taskId === identity.taskId &&
-      changes.some(change => change.from === identity.name && change.videoId === identity.videoId);
+      changes.some(change => (change.from ?? '') === (identity.name ?? '') && change.videoId === identity.videoId);
   });
   if (matches.length !== 1) return null;
   const record = matches[0];
   const change = [...(record.nameCorrections ?? []), ...(record.nameCorrectionPending ? [record.nameCorrectionPending] : [])]
-    .find(item => item.from === identity.name && item.videoId === identity.videoId);
+    .find(item => (item.from ?? '') === (identity.name ?? '') && item.videoId === identity.videoId);
   return { identity: { ...identity, name: change.name }, pending: Boolean(record.nameCorrectionPending) };
 }
 
@@ -387,6 +388,9 @@ export function createWorkflow({
       if (!change) continue;
       syncCorrectName(record.identity, change.name);
       record.identity.name = change.name;
+      if (record.identity.publicationMode !== '已有星图') {
+        record.taskTitle = categoryTaskTitle(record.identity);
+      }
       record.nameCorrections ??= [];
       record.nameCorrections.push(change);
       delete record.nameCorrectionPending;
@@ -400,6 +404,9 @@ export function createWorkflow({
       if (!change) continue;
       await asyncCorrectName(record.identity, change.name);
       record.identity.name = change.name;
+      if (record.identity.publicationMode !== '已有星图') {
+        record.taskTitle = categoryTaskTitle(record.identity);
+      }
       record.nameCorrections ??= [];
       record.nameCorrections.push(change);
       delete record.nameCorrectionPending;
@@ -409,16 +416,41 @@ export function createWorkflow({
 
   const lockBusyMessage = '已有流程正在写状态，请稍后读 status。若进程意外退出，核对 lock 中进程已结束后清理该锁。';
 
+  function reclaimDeadPidLock(path) {
+    try {
+      const info = statSync(path);
+      if (Date.now() - info.mtimeMs < 1000) return false;
+      const raw = readFileSync(path, 'utf8').trim();
+      if (!/^\d+$/.test(raw)) return false;
+      const pid = Number(raw);
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (error) {
+        if (error.code !== 'ESRCH') return false;
+      }
+      unlinkSync(path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function lock(path = lockPath) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    try {
-      const fd = openSync(path, 'wx', 0o600);
-      writeFileSync(fd, String(process.pid));
-      return fd;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      throw new Error(lockBusyMessage);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = openSync(path, 'wx', 0o600);
+        writeFileSync(fd, String(process.pid));
+        return fd;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (attempt === 0 && reclaimDeadPidLock(path)) continue;
+        throw new Error(lockBusyMessage);
+      }
     }
+    throw new Error(lockBusyMessage);
   }
 
   async function lockAsync(path = lockPath, waitMs = 60000) {
@@ -431,6 +463,7 @@ export function createWorkflow({
         return fd;
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
+        if (reclaimDeadPidLock(path)) continue;
         if (Date.now() >= deadline) throw new Error(lockBusyMessage);
         await delay(20);
       }
@@ -557,19 +590,75 @@ export function createWorkflow({
   }
 
   function sameIdentity(a, b) {
-    return sameSheet(a, b) && a.sequence === b.sequence && a.videoId === String(b.videoId) && a.name === b.name;
+    return sameSheet(a, b) && a.sequence === b.sequence && a.videoId === String(b.videoId) && (a.name ?? '') === (b.name ?? '');
+  }
+
+  function reconcileBackfilledSequence(state, entry, rows) {
+    if (!entry || entry.sequence === null || entry.sequence === undefined) return false;
+    const expectedVideo = String(entry.videoId);
+    const expectedName = entry.name ?? '';
+    if (rows?.some(r => sameSheet(r, entry) && r.sequence === null &&
+        String(r.videoId) === expectedVideo && (r.name ?? '') === expectedName)) {
+      return false;
+    }
+    if (!state.completed.some(item => sameIdentity(item.identity, entry))) {
+      const candidates = state.completed.filter(item => {
+        if (!sameSheet(item.identity, entry) || item.identity.sequence !== null ||
+            item.identity.videoId !== expectedVideo || (item.identity.name ?? '') !== expectedName) {
+          return false;
+        }
+        const savedTask = taskIdFor(item) ?? item.identity.taskId;
+        const savedOrder = item.receipts?.['video-ready']?.orderId ?? item.publication?.receipt?.orderId;
+        return (!entry.taskId || savedTask === entry.taskId) && (!entry.orderId || savedOrder === entry.orderId);
+      });
+      if (candidates.length === 1) {
+        candidates[0].identity.sequence = entry.sequence;
+        state.inProgress = state.inProgress.filter(item =>
+          !(sameIdentity(item.identity, entry) && !item.receipts?.['video-ready'] && !item.pending));
+        return true;
+      }
+    } else {
+      const before = state.inProgress.length;
+      state.inProgress = state.inProgress.filter(item =>
+        !(sameIdentity(item.identity, entry) && !item.receipts?.['video-ready'] && !item.pending));
+      if (state.inProgress.length !== before) return true;
+    }
+    if (!findInProgress(state, entry)) {
+      const candidates = state.inProgress.filter(item =>
+        sameSheet(item.identity, entry) && item.identity.sequence === null &&
+        item.identity.videoId === expectedVideo && (item.identity.name ?? '') === expectedName &&
+        ((item.identity.publicationMode ?? '创建星图') !== '已有星图' || item.identity.taskId === entry.taskId));
+      if (candidates.length === 1) {
+        candidates[0].identity.sequence = entry.sequence;
+        return true;
+      }
+    }
+    return false;
   }
 
   function findInProgress(state, entry) {
     return state.inProgress.find(record => sameIdentity(record.identity, entry));
   }
 
-  function plan(state, requestedRow, requestedIdentity, rows = syncReadRows(requestedIdentity?.sheetId)) {
+  function canReplaceUncommittedExistingTask(record, entry, requestedIdentity) {
+    return Boolean(record && entry &&
+      requestedIdentity && requestedIdentity.taskId === entry.taskId &&
+      record.identity.publicationMode === '已有星图' &&
+      (entry.publicationMode ?? '创建星图') === '已有星图' &&
+      numericId(entry.taskId) && entry.taskId !== record.identity.taskId &&
+      !entry.status && !entry.orderId &&
+      !record.pending && !record.verifiedOrder &&
+      !record.receipts?.enrolled && !record.receipts?.ordered && !record.receipts?.['video-ready']);
+  }
+
+  function plan(state, requestedRow, requestedIdentity, rows = syncReadRows(requestedIdentity?.sheetId), persist = false) {
     const entry = requestedIdentity ? findSameRegistration(rows, requestedIdentity) :
       requestedRow ? rows.find(row => row.row === requestedRow) :
         rows.find(row => findInProgress(state, row) && (!row.status || row.status === '待发布')) ??
         rows.find(row => !row.status && !waitsForTaskId(row)) ?? rows.find(row => !row.status);
-    const record = entry && findInProgress(state, entry);
+    if (reconcileBackfilledSequence(state, entry, rows) && persist) saveState(state);
+    const existingRecord = entry && findInProgress(state, entry);
+    const record = existingRecord && canReplaceUncommittedExistingTask(existingRecord, entry, requestedIdentity) ? undefined : existingRecord;
     const finished = entry && state.completed.find(item => sameIdentity(item.identity, entry));
     if (finished?.publication?.receipt || finished && entry.status) {
       return { status: 'already-marked', row: entry.row, tableStatus: entry.status, completed: finished, identity: finished.identity };
@@ -596,9 +685,10 @@ export function createWorkflow({
     return view({ identity, taskTitle, receipts: {} }, entry);
   }
 
-  function buildPublicationView(state, row, identity, rows) {
+  function buildPublicationView(state, row, identity, rows, persist = false) {
     requireCheck(row, '请指定已准备的飞书行号');
     const entry = identity ? findSameRegistration(rows, identity) : rows.find(candidate => candidate.row === row);
+    if (reconcileBackfilledSequence(state, entry, rows) && persist) saveState(state);
     const record = entry && state.completed.find(candidate => sameIdentity(candidate.identity, entry));
     requireCheck(record?.receipts['video-ready'] || record?.publication?.receipt, `飞书第 ${row} 行没有可核实的投稿准备回执`);
     const live = findSameRegistration(rows, record.identity);
@@ -619,8 +709,8 @@ export function createWorkflow({
     return { record, live, post, ready, creator, category, declaration, current };
   }
 
-  function publication(state, command, row, receipt, identity, rows = syncReadRows(identity?.sheetId), preloadedTitles) {
-    const { record, live, post, ready, creator, category, declaration, current } = buildPublicationView(state, row, identity, rows);
+  function publication(state, command, row, receipt, identity, rows = syncReadRows(identity?.sheetId), preloadedTitles, persist = false) {
+    const { record, live, post, ready, creator, category, declaration, current } = buildPublicationView(state, row, identity, rows, persist);
     if (command === 'publish-status') return current();
     if (command === 'publish-prepare') {
       if (current().next === 'publish-begin' && live.status === '待发布') applySelectedTitle(state, record, live, preloadedTitles);
@@ -689,7 +779,7 @@ export function createWorkflow({
   }
 
   function preparePublicationWriteback(state, row, identity, rows) {
-    const { record, live, post, ready, current } = buildPublicationView(state, row, identity, rows);
+    const { record, live, post, ready, current } = buildPublicationView(state, row, identity, rows, true);
     requireCheck(live.status === '待发布' || isPostedPublicationStatus(live.status) || !live.status && post.receipt,
       `飞书第 ${live.row} 行状态是「${live.status}」`);
     requireCheck(post.receipt, '先保存同一订单的投稿回执，再回写飞书');
@@ -708,20 +798,21 @@ export function createWorkflow({
 
   function applyStateTransition(state, command, { row, stage, receipt, identity }, afterSave, snapshot, preloadedTitles) {
     if (command === 'recover-name') {
-      requireCheck(identity && identity.sheetId === sheets.眼膜 && identity.category === '眼膜', '仅可恢复同一眼膜登记');
-      const records = state.inProgress.filter(record => record.identity.sheetId === identity.sheetId &&
+      requireCheck(identity && isTriggerSheet(identity.sheetId ?? originalSheet), '仅可恢复同一受管投放表登记');
+      const records = state.inProgress.filter(record => sameSheet(record.identity, identity) &&
         record.identity.sequence === identity.sequence && record.identity.videoId === identity.videoId &&
         record.identity.category === identity.category && record.identity.publicationMode === identity.publicationMode &&
-        record.identity.taskId === identity.taskId && record.nameCorrectionPending?.from === identity.name);
-      requireCheck(records.length === 1, '没有唯一待恢复的眼膜名称校正');
+        record.identity.taskId === identity.taskId && (record.nameCorrectionPending?.from ?? '') === (identity.name ?? ''));
+      requireCheck(records.length === 1, '没有唯一待恢复的名称校正');
       recoverNameCorrections(state, records);
       return records[0].identity;
     }
-    if (publicationCommands.includes(command)) return publication(state, command, row, receipt, identity, snapshot, preloadedTitles);
+    if (publicationCommands.includes(command)) return publication(state, command, row, receipt, identity, snapshot, preloadedTitles, true);
     if (command === 'sync-ids') {
       requireCheck(row, '请指定要同步 ID 的飞书行号');
       const rows = snapshot ?? syncReadRows(identity?.sheetId);
       const entry = identity ? findSameRegistration(rows, identity) : rows.find(item => item.row === row);
+      if (reconcileBackfilledSequence(state, entry, rows)) saveState(state);
       const record = entry && [...state.inProgress, ...state.completed].find(item => sameIdentity(item.identity, entry));
       requireCheck(record && (record.receipts['task-published'] || record.receipts.assigned),
         `飞书第 ${row} 行暂无可同步的星图任务回执`);
@@ -729,16 +820,23 @@ export function createWorkflow({
       return;
     }
     if (command === 'start') {
-      const planned = plan(state, row, identity, snapshot);
+      const planned = plan(state, row, identity, snapshot, true);
       if (planned.sharePending) {
         const record = findInProgress(state, planned.identity);
         afterSave(record, true);
       }
-      if (!planned.status && !findInProgress(state, planned.identity)) {
-        planned.identity.account = accountFor(planned.identity);
-        if (planned.identity.publicationMode === '创建星图') templateFor(planned.identity);
-        state.inProgress.push({ identity: planned.identity, taskTitle: planned.taskTitle, receipts: {} });
-        saveState(state);
+      if (!planned.status) {
+        const existing = findInProgress(state, planned.identity);
+        if (existing && canReplaceUncommittedExistingTask(existing, planned.identity, identity)) {
+          state.inProgress = state.inProgress.filter(item =>
+            !(sameIdentity(item.identity, planned.identity) && canReplaceUncommittedExistingTask(item, planned.identity, identity)));
+        }
+        if (!findInProgress(state, planned.identity)) {
+          planned.identity.account = accountFor(planned.identity);
+          if (planned.identity.publicationMode === '创建星图') templateFor(planned.identity);
+          state.inProgress.push({ identity: planned.identity, taskTitle: planned.taskTitle, receipts: {} });
+          saveState(state);
+        }
       }
       return planned;
     }
@@ -748,6 +846,7 @@ export function createWorkflow({
     const rows = snapshot ?? syncReadRows(identity?.sheetId ?? (row === undefined ? state.inProgress[0]?.identity.sheetId : undefined));
     const target = identity ? findSameRegistration(rows, identity) :
       row === undefined ? state.inProgress[0]?.identity : rows.find(entry => entry.row === row);
+    if (reconcileBackfilledSequence(state, target, rows)) saveState(state);
     const record = target && findInProgress(state, target);
     requireCheck(record, '该登记行没有可续办的本地记录');
     const current = findSameRegistration(rows, record.identity);
@@ -861,11 +960,11 @@ export function createWorkflow({
       if (stage === 'source-verified' && receipt?.redMagicName &&
           registrationName(receipt.redMagicName) !== registrationName(record.identity.name)) {
         const sourcePath = receipt.copiedPath || receipt.sDrivePath;
-        requireCheck(record.identity.sheetId === sheets.眼膜 && record.identity.category === '眼膜' &&
+        requireCheck(isTriggerSheet(record.identity.sheetId ?? originalSheet) &&
           receipt.videoId === record.identity.videoId && receipt.uniqueId === true &&
           (receipt.apiFile || receipt.apiMedia || matchesVideoName(receipt.videoId, receipt.redMagicName, sourcePath)),
-        receipt.apiFile || receipt.apiMedia ? '眼膜名称校正需要红魔方唯一成片 ID 与 API 原片证据'
-          : '眼膜名称校正需要红魔方同名同 ID 的唯一结果与 S 盘原片证据');
+        receipt.apiFile || receipt.apiMedia ? '名称校正需要红魔方唯一成片 ID 与 API 原片证据'
+          : '名称校正需要红魔方同名同 ID 的唯一结果与 S 盘原片证据');
         if (receipt.apiFile) resolveApiSource(receipt);
         else if (!receipt.apiMedia) resolveSource(receipt.videoId, sourcePath);
         record.nameCorrectionPending = { from: record.identity.name, name: receipt.redMagicName,
@@ -951,12 +1050,12 @@ export function createWorkflow({
     try {
       const state = readState();
       if (command === 'recover-name') {
-        requireCheck(identity && identity.sheetId === sheets.眼膜 && identity.category === '眼膜', '仅可恢复同一眼膜登记');
-        const records = state.inProgress.filter(record => record.identity.sheetId === identity.sheetId &&
+        requireCheck(identity && isTriggerSheet(identity.sheetId ?? originalSheet), '仅可恢复同一受管投放表登记');
+        const records = state.inProgress.filter(record => sameSheet(record.identity, identity) &&
           record.identity.sequence === identity.sequence && record.identity.videoId === identity.videoId &&
           record.identity.category === identity.category && record.identity.publicationMode === identity.publicationMode &&
-          record.identity.taskId === identity.taskId && record.nameCorrectionPending?.from === identity.name);
-        requireCheck(records.length === 1, '没有唯一待恢复的眼膜名称校正');
+          record.identity.taskId === identity.taskId && (record.nameCorrectionPending?.from ?? '') === (identity.name ?? ''));
+        requireCheck(records.length === 1, '没有唯一待恢复的名称校正');
         await recoverNameCorrectionsAsync(state, records);
         return records[0].identity;
       }
@@ -968,6 +1067,7 @@ export function createWorkflow({
         requireCheck(row !== undefined || identity || state.inProgress.length <= 1, '有多条未完成记录，请指定飞书行号');
         const target = identity ? findSameRegistration(snapshot, identity) :
           row === undefined ? state.inProgress[0]?.identity : snapshot.find(entry => entry.row === row);
+        if (reconcileBackfilledSequence(state, target, snapshot)) saveState(state);
         const record = target && findInProgress(state, target);
         requireCheck(record, '该登记行没有可续办的本地记录');
         findSameRegistration(snapshot, record.identity);
@@ -977,14 +1077,15 @@ export function createWorkflow({
       } else if (command === 'record' && stage === 'source-verified' && receipt?.redMagicName) {
         const target = identity ? findSameRegistration(snapshot, identity) :
           row === undefined ? state.inProgress[0]?.identity : snapshot.find(entry => entry.row === row);
+        if (reconcileBackfilledSequence(state, target, snapshot)) saveState(state);
         const record = target && findInProgress(state, target);
         if (record && registrationName(receipt.redMagicName) !== registrationName(record.identity.name)) {
           const sourcePath = receipt.copiedPath || receipt.sDrivePath;
-          requireCheck(record.identity.sheetId === sheets.眼膜 && record.identity.category === '眼膜' &&
+          requireCheck(isTriggerSheet(record.identity.sheetId ?? originalSheet) &&
             receipt.videoId === record.identity.videoId && receipt.uniqueId === true &&
             (receipt.apiFile || receipt.apiMedia || matchesVideoName(receipt.videoId, receipt.redMagicName, sourcePath)),
-          receipt.apiFile || receipt.apiMedia ? '眼膜名称校正需要红魔方唯一成片 ID 与 API 原片证据'
-            : '眼膜名称校正需要红魔方同名同 ID 的唯一结果与 S 盘原片证据');
+          receipt.apiFile || receipt.apiMedia ? '名称校正需要红魔方唯一成片 ID 与 API 原片证据'
+            : '名称校正需要红魔方同名同 ID 的唯一结果与 S 盘原片证据');
           if (receipt.apiFile) resolveApiSource(receipt);
           else if (!receipt.apiMedia) resolveSource(receipt.videoId, sourcePath);
           record.nameCorrectionPending = { from: record.identity.name, name: receipt.redMagicName,

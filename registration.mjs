@@ -1,6 +1,8 @@
 import { executable } from './config/machine.mjs';
 import { categoryOf, triggerAdminFor } from './category.mjs';
 import { execFile, execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { workbookToken, sheets } from './config/workbook.mjs';
@@ -11,6 +13,7 @@ export const triggerResults = {
   source: '办理中｜核对原片', customer: '办理中｜查重、建单或派单',
   enroll: '办理中｜达人报名', order: '办理中｜客户下单', upload: '办理中｜上传或核验视频',
   publish: '办理中｜核验投稿与回写', preheat: '等报名开放｜自动复查',
+  dailyLimit: '今日抖音投稿已达上限｜次日10:00自动续发',
   pageRetry: '页面超时｜原单自动续办', capacity: '页面已满｜自动重试', lock: '回执写入繁忙｜自动重试',
   preview: '上传未就绪｜原单自动重试', recheck: '投稿结果待确认｜自动回读',
   feishuRetry: '飞书暂时不可用｜原单自动核验回写',
@@ -23,8 +26,10 @@ export const triggerResults = {
   submitted: '完成｜已投稿', rejected: '完成｜审核拒绝，原因见流程状态',
 };
 const resultValues = new Set(Object.values(triggerResults));
+export const isValidTriggerResult = value => resultValues.has(value) ||
+  (typeof value === 'string' && /^(?:已暂停|卡审)｜[^\r\n]{1,90}$/.test(value));
 export const finishedTrigger = value => [triggerResults.completed, triggerResults.submitted, triggerResults.rejected].includes(value);
-export const claimedTrigger = value => resultValues.has(value) && value !== triggerResults.waitingId && !finishedTrigger(value);
+export const claimedTrigger = value => isValidTriggerResult(value) && value !== triggerResults.waitingId && !finishedTrigger(value);
 const workbookEndpoint = `/open-apis/sheets/v2/spreadsheets/${workbookToken}`;
 const valuesEndpoint = `${workbookEndpoint}/values`;
 export const originalSheet = sheets.抛光;
@@ -58,7 +63,7 @@ function feishuArgs(method, endpoint, data, params) {
 }
 
 const feishuTransientCode = 'XINGTU_FEISHU_TRANSIENT';
-const transientFeishuDiagnostic = /\b(?:429|50[0234])\b|rate limit|too many requests|context deadline exceeded|i\/o timeout|connection reset|unexpected EOF|temporarily unavailable|请求超时|请求频率|限流|服务暂不可用/i;
+const transientFeishuDiagnostic = /\b(?:429|50[0234])\b|rate limit|too many requests|context deadline exceeded|i\/o timeout|\btimeout\b|"type"\s*:\s*"network"|API call failed|TLS handshake|socket hang up|connection reset|unexpected EOF|\bEOF\b|temporarily unavailable|service unavailable|bad gateway|gateway timeout|请求超时|请求频率|限流|服务暂不可用|网络异常/i;
 const permanentFeishuDiagnostic = /\b(?:400|401|403|404)\b|permission denied|forbidden|invalid (?:argument|parameter|token)|access denied|无权限|权限不足|无效参数/i;
 
 export function isTransientFeishuError(error) {
@@ -87,7 +92,7 @@ function parseFeishuStdout(stdout) {
 function feishu(method, endpoint, data, params) {
   try {
     return parseFeishuStdout(execFileSync(executable('feishu'), feishuArgs(method, endpoint, data, params), {
-      encoding: 'utf8', timeout: 15000,
+      encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024,
     }));
   } catch (error) {
     throw feishuFailure(error);
@@ -97,7 +102,7 @@ function feishu(method, endpoint, data, params) {
 async function feishuAsync(method, endpoint, data, params) {
   try {
     const { stdout } = await execFeishu(executable('feishu'), feishuArgs(method, endpoint, data, params), {
-      encoding: 'utf8', timeout: 15000, maxBuffer: 4 * 1024 * 1024,
+      encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024,
     });
     return parseFeishuStdout(stdout);
   } catch (error) {
@@ -106,7 +111,7 @@ async function feishuAsync(method, endpoint, data, params) {
 }
 
 export function registrationName(title) {
-  return title.trim().replace(/^(?:抛光|软膜|眼膜|泥膜)[-‐‑–—]\s*/, '').replace(/\s+/g, ' ');
+  return String(title ?? '').trim().replace(/^(?:抛光|软膜|眼膜|泥膜)[-‐‑–—]\s*/, '').replace(/\s+/g, ' ');
 }
 
 export function videoIdFrom(value) {
@@ -123,9 +128,41 @@ function cellText(value) {
   return value;
 }
 
+export function projectUnifiedLifecycleCell(rawValue) {
+  const value = cellText(rawValue);
+  const text = typeof value === 'string' ? value.trim() : String(value ?? '').trim();
+  if (!text) return { status: '', result: '' };
+  if (isPostedPublicationStatus(text)) return { status: text, result: triggerResults.submitted };
+  if (isRejectedPublicationStatus(text)) return { status: text, result: triggerResults.rejected };
+  if (text === '待发布') return { status: '待发布', result: triggerResults.publish };
+  if (text.startsWith('待发布｜')) {
+    const sub = text.slice('待发布｜'.length).trim();
+    if (sub === '今日抖音投稿已达上限，次日10:00自动续发' || sub === '今日投稿达上限，次日10:00自动续发') {
+      return { status: '待发布', result: triggerResults.dailyLimit };
+    }
+    return { status: '待发布', result: isValidTriggerResult(sub) ? sub : triggerResults.publish };
+  }
+  if (isValidTriggerResult(text)) return { status: '', result: text };
+  return { status: text, result: '' };
+}
+
+export function formatUnifiedLifecycleCell(currentStatus, result) {
+  if (result === triggerResults.submitted || result === triggerResults.completed) {
+    return isPostedPublicationStatus(currentStatus) ? currentStatus : '已投稿';
+  }
+  if (result === triggerResults.rejected) {
+    return isRejectedPublicationStatus(currentStatus) ? currentStatus : '被拒绝（请核对平台拒审原因）';
+  }
+  if (currentStatus === '待发布') {
+    return result === triggerResults.publish ? '待发布' : `待发布｜${result}`;
+  }
+  return result;
+}
+
 export function parseRegistrationTable(values) {
   const [columns = [], ...rows] = values ?? [];
   const statusIndex = columns.findIndex(name => ['流程状态', '是否完成'].includes(name));
+  const unifiedStatus = columns.indexOf('触发结果') < 0;
   const modeIndex = columns.indexOf('发布形式');
   const taskIndex = columns.indexOf('星图任务 ID');
   const orderIndex = columns.indexOf('抖音订单 ID');
@@ -144,13 +181,19 @@ export function parseRegistrationTable(values) {
     taskColumn: columnLetter(taskIndex),
     orderColumn: columnLetter(orderIndex),
     rows: rows.flatMap((row, index) => {
-      const name = row?.[nameIndex];
-      if (typeof name !== 'string' || !name.trim()) return [];
+      const rawName = cellText(row?.[nameIndex]);
+      const hasName = typeof rawName === 'string' ? Boolean(rawName.trim()) : Boolean(String(rawName ?? '').trim());
+      const videoId = typeof row?.[idIndex] === 'string' ? row[idIndex].trim() : row?.[idIndex];
+      const hasNumericVideoId = /^\d+$/.test(String(videoId ?? '').trim());
+      if (!hasName && !hasNumericVideoId) return [];
+      const name = hasName ? (typeof rawName === 'string' ? rawName : String(rawName)) : '';
       const sequence = row[0];
-      const videoId = typeof row[idIndex] === 'string' ? row[idIndex].trim() : row[idIndex];
       const category = categoryIndex < 0 ? '抛光' : String(cellText(row[categoryIndex]) ?? '').trim();
       const publicationMode = modeIndex >= 0 ? String(row[modeIndex] ?? '').trim() : '创建星图';
-      return [{ row: index + 2, sequence, videoId, name, category, publicationMode, status: row[statusIndex] || '',
+      const rawStatusCell = row[statusIndex] || '';
+      const projected = unifiedStatus ? projectUnifiedLifecycleCell(rawStatusCell) : { status: rawStatusCell };
+      return [{ row: index + 2, sequence, videoId, name, category, publicationMode, status: projected.status,
+        ...(unifiedStatus ? { unifiedResult: projected.result, unifiedStatus: true } : {}),
         taskId: typeof row[taskIndex] === 'string' ? row[taskIndex].trim() : row[taskIndex],
         orderId: typeof row[orderIndex] === 'string' ? row[orderIndex].trim() : row[orderIndex], specifiedTitle: cellText(row[titleIndex]) ?? '',
         aiGenerated: String(cellText(row[aiIndex]) ?? '').trim() || '否' }];
@@ -220,16 +263,18 @@ export async function readRegistrationAsync(sheetId) {
 
 function triggerColumns(header) {
   const checkbox = header?.indexOf('启动星图') ?? -1;
-  const result = header?.indexOf('触发结果') ?? -1;
+  const legacyResult = header?.indexOf('触发结果') ?? -1;
+  const status = header?.findIndex(name => ['流程状态', '是否完成'].includes(name)) ?? -1;
+  const result = legacyResult >= 0 ? legacyResult : status;
   if (checkbox < 0 || result < 0) throw new Error('飞书登记表触发区表头待核对');
-  return { checkbox, result };
+  return { checkbox, result, unified: legacyResult < 0 };
 }
 
 function parseSheetTriggers(sheetIds, valueRanges) {
   return sheetIds.flatMap(sheetId => {
     const values = valueRanges.find(item => item.range.split('!')[0] === sheetId)?.values;
     rememberHeader(sheetId, values?.[0]);
-    const { checkbox, result } = triggerColumns(values?.[0]);
+    const { checkbox, result, unified } = triggerColumns(values?.[0]);
     const defaultCategory = activeSheets[sheetId];
     return parseRegistrationTable(values).rows.map(entry => {
       const cells = values[entry.row - 1];
@@ -237,7 +282,11 @@ function parseSheetTriggers(sheetIds, valueRanges) {
       return {
         ...entry,
         ...(defaultCategory && !entry.category ? { category: defaultCategory } : {}),
-        sheetId, checked, result: cells[result], resultIndex: result,
+        sheetId,
+        checked,
+        result: unified ? entry.unifiedResult : cells[result],
+        resultIndex: result,
+        unifiedStatus: unified,
       };
     });
   });
@@ -258,25 +307,38 @@ export async function readSheetTriggersAsync() {
 }
 
 export function writeSheetTrigger(row, result, sheetId = originalSheet) {
-  if (!resultValues.has(result)) throw new Error('无法识别的触发结果');
-  const column = String.fromCharCode(65 + triggerColumns(readHeader(sheetId)).result);
+  if (!isValidTriggerResult(result)) throw new Error('无法识别的触发结果');
+  const { result: colIndex, unified } = triggerColumns(readHeader(sheetId));
+  const column = String.fromCharCode(65 + colIndex);
   const range = `${sheetId}!${column}${row}:${column}${row}`;
-  feishu('PUT', valuesEndpoint, { valueRange: { range, values: [[result]] } });
+  let cellValue = result;
+  if (unified) {
+    const currentRaw = feishu('GET', `${valuesEndpoint}/${range}`).valueRange?.values?.[0]?.[0] ?? '';
+    cellValue = formatUnifiedLifecycleCell(projectUnifiedLifecycleCell(currentRaw).status, result);
+  }
+  feishu('PUT', valuesEndpoint, { valueRange: { range, values: [[cellValue]] } });
 }
 
 export async function writeSheetTriggerAsync(row, result, sheetId = originalSheet) {
-  if (!resultValues.has(result)) throw new Error('无法识别的触发结果');
-  const column = String.fromCharCode(65 + triggerColumns(await readHeaderAsync(sheetId)).result);
+  if (!isValidTriggerResult(result)) throw new Error('无法识别的触发结果');
+  const { result: colIndex, unified } = triggerColumns(await readHeaderAsync(sheetId));
+  const column = String.fromCharCode(65 + colIndex);
   const range = `${sheetId}!${column}${row}:${column}${row}`;
-  await feishuAsync('PUT', valuesEndpoint, { valueRange: { range, values: [[result]] } });
+  let cellValue = result;
+  if (unified) {
+    const currentRaw = (await feishuAsync('GET', `${valuesEndpoint}/${range}`))?.valueRange?.values?.[0]?.[0] ?? '';
+    cellValue = formatUnifiedLifecycleCell(projectUnifiedLifecycleCell(currentRaw).status, result);
+  }
+  await feishuAsync('PUT', valuesEndpoint, { valueRange: { range, values: [[cellValue]] } });
 }
 
 function buildProgressRanges(changes) {
   return changes.map(({ row, result }) => {
-    if (!resultValues.has(result) || !Number.isInteger(row.resultIndex) || row.resultIndex < 0 ||
+    if (!isValidTriggerResult(result) || !Number.isInteger(row.resultIndex) || row.resultIndex < 0 ||
         !Object.hasOwn(activeSheets, row.sheetId)) throw new Error('无法核对待更新的飞书进度列');
     const cell = String.fromCharCode(65 + row.resultIndex) + row.row;
-    return { range: row.sheetId + '!' + cell + ':' + cell, values: [[result]] };
+    const cellValue = row.unifiedStatus ? formatUnifiedLifecycleCell(row.status, result) : result;
+    return { range: row.sheetId + '!' + cell + ':' + cell, values: [[cellValue]] };
   });
 }
 
@@ -295,8 +357,9 @@ function requiredWritebackColumns(header) {
   const { result } = triggerColumns(header);
   const statusIndex = header?.findIndex(name => ['流程状态', '是否完成'].includes(name)) ?? -1;
   const orderIndex = header?.indexOf('抖音订单 ID') ?? -1;
+  const screenshotIndex = header?.findIndex(name => ['卡审截图', '驳回截图'].includes(name)) ?? -1;
   if (statusIndex < 0) throw new Error('飞书登记表缺少流程状态列');
-  return [orderIndex, statusIndex, result].filter(index => index >= 0).map(index => index + 1);
+  return [...new Set([orderIndex, statusIndex, result, screenshotIndex].filter(index => index >= 0))].map(index => index + 1);
 }
 
 function matchingProtectedRanges(ranges, requiredCols) {
@@ -449,8 +512,13 @@ export async function readVideoTitlesAsync(category = '抛光', request = feishu
 }
 
 export function findSameRegistration(rows, identity) {
-  const matches = rows.filter(row => sameSheet(row, identity) && row.sequence === identity.sequence &&
-    String(row.videoId) === identity.videoId?.trim() && row.name === identity.name);
+  const expectedName = identity.name ?? '';
+  let matches = rows.filter(row => sameSheet(row, identity) && row.sequence === identity.sequence &&
+    String(row.videoId) === identity.videoId?.trim() && (row.name ?? '') === expectedName);
+  if (matches.length === 0 && identity.sequence === null) {
+    matches = rows.filter(row => sameSheet(row, identity) && row.sequence !== null &&
+      String(row.videoId) === identity.videoId?.trim() && (row.name ?? '') === expectedName);
+  }
   if (matches.length !== 1) {
     throw new Error('飞书行身份已变化或重复，请先核对该条素材的登记记录');
   }
@@ -466,59 +534,138 @@ export function findSameRegistration(rows, identity) {
   return entry;
 }
 
-// Only change the name of the same uniquely identified eye-mask registration.
+// Only change the name of a uniquely identified registration in an active trigger sheet.
 export function correctEyeSourceName(identity, name) {
-  if (identity.sheetId !== sheets.眼膜 || identity.category !== '眼膜' || typeof name !== 'string' || !name.trim()) {
-    throw new Error('仅眼膜登记允许按已核实的原片名称校正');
+  const sheetId = identity.sheetId ?? originalSheet;
+  if (!isTriggerSheet(sheetId) || identity.category !== activeSheets[sheetId] || typeof name !== 'string' || !name.trim()) {
+    throw new Error('仅受管投放表登记允许按已核实的原片名称校正');
   }
-  const values = readValues(registrationColumns, identity.sheetId);
+  const values = readValues(registrationColumns, sheetId);
   const { rows: parsed } = parseRegistrationTable(values);
-  const rows = parsed.map(row => ({ ...row, sheetId: identity.sheetId }));
+  const rows = withDefaultSheetCategory(parsed, sheetId);
   const sameId = rows.filter(row => String(row.videoId) === identity.videoId);
-  if (sameId.length !== 1) throw new Error('飞书中成片 ID 不唯一，不能自动校正名称');
-  const row = sameId[0];
-  const expected = { ...identity, name: row.name };
+  const activeSameId = sameId.filter(row => row.sequence === identity.sequence || !isRejectedPublicationStatus(row.status));
+  if (activeSameId.length !== 1) throw new Error('飞书中成片 ID 不唯一，不能自动校正名称');
+  const row = activeSameId[0];
+  const expected = { ...identity, sheetId, name: row.name ?? '' };
   findSameRegistration(rows, expected);
-  if (![identity.name, name].includes(row.name)) throw new Error('飞书名称已被其他人修改，暂停校正');
-  if (row.name !== name) {
+  if (![identity.name ?? '', name].includes(row.name ?? '')) throw new Error('飞书名称已被其他人修改，暂停校正');
+  if ((row.name ?? '') !== name) {
     const index = values[0].findIndex(value => ['名称', '成片名称'].includes(value));
     if (index < 0 || index >= 26) throw new Error('无法定位飞书成片名称列');
     const cell = `${String.fromCharCode(65 + index)}${row.row}`;
-    feishu('PUT', valuesEndpoint, { valueRange: { range: `${identity.sheetId}!${cell}:${cell}`, values: [[name]] } });
+    feishu('PUT', valuesEndpoint, { valueRange: { range: `${sheetId}!${cell}:${cell}`, values: [[name]] } });
   }
-  return verifyWrite(() => findSameRegistration(readRegistration(identity.sheetId), { ...identity, name }),
+  return verifyWrite(() => findSameRegistration(readRegistration(sheetId), { ...identity, sheetId, name }),
     entry => entry.name === name, '原片名称未按预期写入飞书');
 }
 
 export async function correctEyeSourceNameAsync(identity, name) {
-  if (identity.sheetId !== sheets.眼膜 || identity.category !== '眼膜' || typeof name !== 'string' || !name.trim()) {
-    throw new Error('仅眼膜登记允许按已核实的原片名称校正');
+  const sheetId = identity.sheetId ?? originalSheet;
+  if (!isTriggerSheet(sheetId) || identity.category !== activeSheets[sheetId] || typeof name !== 'string' || !name.trim()) {
+    throw new Error('仅受管投放表登记允许按已核实的原片名称校正');
   }
-  const values = await readValuesAsync(registrationColumns, identity.sheetId);
+  const values = await readValuesAsync(registrationColumns, sheetId);
   const { rows: parsed } = parseRegistrationTable(values);
-  const rows = parsed.map(row => ({ ...row, sheetId: identity.sheetId }));
+  const rows = withDefaultSheetCategory(parsed, sheetId);
   const sameId = rows.filter(row => String(row.videoId) === identity.videoId);
-  if (sameId.length !== 1) throw new Error('飞书中成片 ID 不唯一，不能自动校正名称');
-  const row = sameId[0];
-  const expected = { ...identity, name: row.name };
+  const activeSameId = sameId.filter(row => row.sequence === identity.sequence || !isRejectedPublicationStatus(row.status));
+  if (activeSameId.length !== 1) throw new Error('飞书中成片 ID 不唯一，不能自动校正名称');
+  const row = activeSameId[0];
+  const expected = { ...identity, sheetId, name: row.name ?? '' };
   findSameRegistration(rows, expected);
-  if (![identity.name, name].includes(row.name)) throw new Error('飞书名称已被其他人修改，暂停校正');
-  if (row.name !== name) {
+  if (![identity.name ?? '', name].includes(row.name ?? '')) throw new Error('飞书名称已被其他人修改，暂停校正');
+  if ((row.name ?? '') !== name) {
     const index = values[0].findIndex(value => ['名称', '成片名称'].includes(value));
     if (index < 0 || index >= 26) throw new Error('无法定位飞书成片名称列');
     const cell = `${String.fromCharCode(65 + index)}${row.row}`;
-    await feishuAsync('PUT', valuesEndpoint, { valueRange: { range: `${identity.sheetId}!${cell}:${cell}`, values: [[name]] } });
+    await feishuAsync('PUT', valuesEndpoint, { valueRange: { range: `${sheetId}!${cell}:${cell}`, values: [[name]] } });
   }
-  return verifyWriteAsync(async () => findSameRegistration(await readRegistrationAsync(identity.sheetId), { ...identity, name }),
+  return verifyWriteAsync(async () => findSameRegistration(await readRegistrationAsync(sheetId), { ...identity, sheetId, name }),
     entry => entry.name === name, '原片名称未按预期写入飞书');
+}
+
+export async function correctSourceVideoIdAsync(identity, newVideoId) {
+  const sheetId = identity.sheetId ?? originalSheet;
+  if (!isTriggerSheet(sheetId) || !/^\d+$/.test(String(newVideoId ?? '').trim())) {
+    throw new Error('需要受管投放表与完整的数字成片 ID');
+  }
+  const cleanId = String(newVideoId).trim();
+  const values = await readValuesAsync(registrationColumns, sheetId);
+  const { rows: parsed } = parseRegistrationTable(values);
+  const rows = parsed.map(row => ({ ...row, sheetId }));
+  if (rows.some(row => String(row.videoId) === cleanId)) {
+    throw new Error(`成片 ID ${cleanId} 在本表已存在，不能自动替换`);
+  }
+  const entry = findSameRegistration(rows, identity);
+  if (entry.status || entry.orderId) throw new Error('已有订单或流程状态的行不能自动替换成片 ID');
+  const index = values[0].findIndex(value => ['成片 ID', '红魔方成片 ID'].includes(value));
+  if (index < 0 || index >= 26) throw new Error('无法定位飞书红魔方成片 ID 列');
+  const cell = `${String.fromCharCode(65 + index)}${entry.row}`;
+  await feishuAsync('PUT', valuesEndpoint, { valueRange: { range: `${sheetId}!${cell}:${cell}`, values: [[Number(cleanId)]] } });
+  return verifyWriteAsync(async () => findSameRegistration(await readRegistrationAsync(sheetId), { ...identity, videoId: cleanId }),
+    row => String(row.videoId) === cleanId, '红魔方成片 ID 未按预期写入飞书');
+}
+
+export async function clearOccupiedTaskIdAsync(identity, targetRow) {
+  const sheetId = identity.sheetId ?? originalSheet;
+  const table = await readRegistrationTableAsync(sheetId);
+  if (!table.taskColumn) throw new Error('无法定位飞书星图任务 ID 列');
+  const entry = targetRow
+    ? table.rows.find(row => row.row === targetRow && String(row.videoId) === String(identity.videoId))
+    : findSameRegistration(table.rows, identity);
+  if (!entry) throw new Error('未定位待清理重复任务 ID 的登记行');
+  if (entry.status || entry.orderId) throw new Error('已有订单或流程状态的行不能清空任务 ID');
+  const header = await readHeaderAsync(sheetId);
+  const resultColumn = String.fromCharCode(65 + triggerColumns(header).result);
+  const taskCell = `${table.taskColumn}${entry.row}`;
+  const resultCell = `${resultColumn}${entry.row}`;
+  await feishuAsync('POST', workbookEndpoint + '/values_batch_update', {
+    valueRanges: [
+      { range: `${sheetId}!${taskCell}:${taskCell}`, values: [['']] },
+      { range: `${sheetId}!${resultCell}:${resultCell}`, values: [[triggerResults.waitingId]] },
+    ],
+  });
+  return verifyWriteAsync(async () => (await readRegistrationAsync(sheetId)).find(row => row.row === entry.row),
+    row => !row?.taskId, '重复星图任务 ID 未在飞书清空');
 }
 
 export function waitsForTaskId(row) {
   return !row.status && ['', '已有星图'].includes(row.publicationMode) && !row.taskId;
 }
 
+const localLedgerDir = fileURLToPath(new URL('./.xingtu-local', import.meta.url));
+
+function historicallyUsedTasksByCategory() {
+  const used = new Map();
+  const add = (cat, tid) => {
+    if (!cat || !tid) return;
+    if (!used.has(cat)) used.set(cat, new Set());
+    used.get(cat).add(String(tid));
+  };
+  try {
+    const hot = JSON.parse(readFileSync(`${localLedgerDir}/receipt.json`, 'utf8'));
+    for (const rec of [...(hot.completed ?? []), ...(hot.inProgress ?? [])]) {
+      const tid = rec?.identity?.taskId ?? rec?.receipts?.['task-published']?.taskId ?? rec?.receipts?.assigned?.taskId;
+      if (tid) add(rec?.identity?.category, tid);
+    }
+  } catch {}
+  try {
+    const archive = readFileSync(`${localLedgerDir}/receipt-archive.jsonl`, 'utf8');
+    for (const line of archive.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line);
+        const tid = rec?.identity?.taskId ?? rec?.receipts?.['task-published']?.taskId ?? rec?.receipts?.assigned?.taskId;
+        if (tid) add(rec?.identity?.category, tid);
+      } catch {}
+    }
+  } catch {}
+  return used;
+}
+
 // Allocate one slot per task and category. Include unfilled rows so a task can arrive before its video.
-export function sharedTaskSlot(values, category, taskId) {
+export function sharedTaskSlot(values, category, taskId, usedTaskIds) {
   const [header, ...rows] = values;
   function column(label) {
     const index = header.indexOf(label);
@@ -527,10 +674,16 @@ export function sharedTaskSlot(values, category, taskId) {
   }
   const mode = column('发布形式'), task = column('星图任务 ID');
   const order = column('抖音订单 ID'), status = column('流程状态'), product = column('品类');
-  const name = column('成片名称'), video = column('红魔方成片 ID'), result = column('触发结果');
-  if (rows.some(row => row[task] === taskId)) return null;
+  const name = column('成片名称'), video = column('红魔方成片 ID');
+  const result = header.indexOf('触发结果');
+  if (rows.some(row => row[task] === taskId) || usedTaskIds?.has(String(taskId))) return null;
+  const emptyOrWaitingStatus = row => {
+    if (result >= 0) return !row[status] && (!row[result] || row[result] === triggerResults.waitingId);
+    const projected = projectUnifiedLifecycleCell(row[status]);
+    return !projected.status && (!projected.result || projected.result === triggerResults.waitingId);
+  };
   const eligible = row => (!row[product] || cellText(row[product]) === category) &&
-    !row[task] && !row[order] && !row[status] && (!row[result] || row[result] === triggerResults.waitingId) && (!row[mode] || row[mode] === '已有星图');
+    !row[task] && !row[order] && emptyOrWaitingStatus(row) && (!row[mode] || row[mode] === '已有星图');
   let index = rows.findIndex(row => eligible(row) && (row[name] || row[video] || row[mode]));
   if (index < 0) index = rows.findIndex(eligible);
   if (index < 0) throw new Error(category + '投放表没有可同步的位置');
@@ -563,13 +716,13 @@ async function verifyWriteAsync(read, matches, errorMessage) {
   throw new Error(errorMessage);
 }
 
-function buildShareAssignments(identity, taskId, tables) {
+function buildShareAssignments(identity, taskId, tables, usedByCategory) {
   const targets = Object.entries({ ...activeSheets, [sheets.泥膜]: '泥膜' })
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
   const assignments = targets.flatMap(([sheet, category]) => {
     const table = tables.get(sheet);
     if (!table?.length) throw new Error(category + '投放表没有返回登记区');
-    const slot = sharedTaskSlot(table, category, taskId);
+    const slot = sharedTaskSlot(table, category, taskId, usedByCategory?.get(category));
     return slot ? [{ sheet, category, slot }] : [];
   });
   const valueRanges = assignments.flatMap(({ sheet, category, slot }) => {
@@ -592,7 +745,7 @@ function shareCreatedTask(identity, taskId) {
   const targets = Object.entries({ ...activeSheets, [sheets.泥膜]: '泥膜' })
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
   const tables = readBatchRanges(targets.map(([sheet]) => sheet + '!' + registrationColumns));
-  const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables);
+  const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables, historicallyUsedTasksByCategory());
   if (!assignments.length) return;
   feishu('POST', workbookEndpoint + '/values_batch_update', { valueRanges });
   verifyWrite(() => readBatchRanges(verifyRanges), matches, '跨表同步任务 ID 未通过回读');
@@ -602,7 +755,7 @@ async function shareCreatedTaskAsync(identity, taskId) {
   const targets = Object.entries({ ...activeSheets, [sheets.泥膜]: '泥膜' })
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
   const tables = await readBatchRangesAsync(targets.map(([sheet]) => sheet + '!' + registrationColumns));
-  const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables);
+  const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables, historicallyUsedTasksByCategory());
   if (!assignments.length) return;
   await feishuAsync('POST', workbookEndpoint + '/values_batch_update', { valueRanges });
   await verifyWriteAsync(() => readBatchRangesAsync(verifyRanges), matches, '跨表同步任务 ID 未通过回读');
@@ -687,11 +840,18 @@ function updateRegistrationStatus(identity, expected, status, order) {
   if (entry.status !== expected) throw new Error(`飞书第 ${entry.row} 行状态已变为「${entry.status}」`);
   const cell = `${statusColumn}${entry.row}`;
   const range = `${sheetId}!${cell}:${cell}`;
-  if (order && isRejectedPublicationStatus(status)) {
-    const resultColumn = String.fromCharCode(65 + triggerColumns(readHeader(sheetId)).result);
+  const { result: resultIdx, unified } = triggerColumns(readHeader(sheetId));
+  if (!unified && order && isRejectedPublicationStatus(status)) {
+    const resultColumn = String.fromCharCode(65 + resultIdx);
     feishu('POST', workbookEndpoint + '/values_batch_update', { valueRanges: [
       { range, values: [[status]] },
       { range: `${sheetId}!${resultColumn}${entry.row}:${resultColumn}${entry.row}`, values: [[triggerResults.rejected]] },
+    ] });
+  } else if (!unified && order && isRejectedPublicationStatus(expected) && !isRejectedPublicationStatus(status)) {
+    const resultColumn = String.fromCharCode(65 + resultIdx);
+    feishu('POST', workbookEndpoint + '/values_batch_update', { valueRanges: [
+      { range, values: [[status]] },
+      { range: `${sheetId}!${resultColumn}${entry.row}:${resultColumn}${entry.row}`, values: [[triggerResults.submitted]] },
     ] });
   } else {
     feishu('PUT', valuesEndpoint, { valueRange: { range, values: [[status]] } });
@@ -710,11 +870,18 @@ async function updateRegistrationStatusAsync(identity, expected, status, order) 
   if (entry.status !== expected) throw new Error(`飞书第 ${entry.row} 行状态已变为「${entry.status}」`);
   const cell = `${statusColumn}${entry.row}`;
   const range = `${sheetId}!${cell}:${cell}`;
-  if (order && isRejectedPublicationStatus(status)) {
-    const resultColumn = String.fromCharCode(65 + triggerColumns(await readHeaderAsync(sheetId)).result);
+  const { result: resultIdx, unified } = triggerColumns(await readHeaderAsync(sheetId));
+  if (!unified && order && isRejectedPublicationStatus(status)) {
+    const resultColumn = String.fromCharCode(65 + resultIdx);
     await feishuAsync('POST', workbookEndpoint + '/values_batch_update', { valueRanges: [
       { range, values: [[status]] },
       { range: `${sheetId}!${resultColumn}${entry.row}:${resultColumn}${entry.row}`, values: [[triggerResults.rejected]] },
+    ] });
+  } else if (!unified && order && isRejectedPublicationStatus(expected) && !isRejectedPublicationStatus(status)) {
+    const resultColumn = String.fromCharCode(65 + resultIdx);
+    await feishuAsync('POST', workbookEndpoint + '/values_batch_update', { valueRanges: [
+      { range, values: [[status]] },
+      { range: `${sheetId}!${resultColumn}${entry.row}:${resultColumn}${entry.row}`, values: [[triggerResults.submitted]] },
     ] });
   } else {
     await feishuAsync('PUT', valuesEndpoint, { valueRange: { range: `${sheetId}!${cell}:${cell}`, values: [[status]] } });
@@ -740,7 +907,7 @@ export function setSubmittedPublicationAsync(identity, expected = '待发布') {
 }
 
 export function isRejectedPublicationStatus(value) {
-  return /^被拒绝（[\s\S]+）$/.test(value ?? '');
+  return /^(?:被拒绝（[\s\S]+）|被拒绝｜[\s\S]+)$/.test(value ?? '');
 }
 
 export function isPublicationReviewStatus(value) {
@@ -752,8 +919,9 @@ export function isPostedPublicationStatus(value) {
 }
 
 export function setReviewedPublicationAsync(identity, { taskId, orderId, status }, expected = '已投稿') {
-  if (!/^\d+$/.test(taskId ?? '') || !/^\d+$/.test(orderId ?? '') ||
-      !isPublicationReviewStatus(status) || !isPostedPublicationStatus(expected)) {
+  const validStatus = isPublicationReviewStatus(status) || (status === '已投稿' && isRejectedPublicationStatus(expected));
+  const validExpected = isPostedPublicationStatus(expected) || isRejectedPublicationStatus(expected);
+  if (!/^\d+$/.test(taskId ?? '') || !/^\d+$/.test(orderId ?? '') || !validStatus || !validExpected) {
     throw new Error('需要同单任务 ID、订单 ID 和可核实的审核状态');
   }
   return updateRegistrationStatusAsync(identity, expected, status, { taskId, orderId });

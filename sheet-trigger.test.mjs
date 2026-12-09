@@ -4,8 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createSheetTrigger, runFromAutomation } from './sheet-trigger.mjs';
-import { createWorkbookWakeup, isWorkbookEdit, isXingtuQuietHours, nextXingtuOpenTime, wakeWorkbook } from './feishu-edit-events.mjs';
+import {
+  canRunIdlePublicationAudit, createSheetTrigger, idleAuditMinIntervalMs,
+  runFromAutomation, shouldEscalateReviewToCodex,
+} from './sheet-trigger.mjs';
+import { createWorkbookWakeup, isActiveBatchWorker, isWorkbookEdit, isXingtuQuietHours, nextXingtuOpenTime, wakeWorkbook } from './feishu-edit-events.mjs';
 import { originalSheet, sharedTaskSlot, triggerResults as R, workbookToken } from './registration.mjs';
 
 function fixture(context, change = {}) {
@@ -1329,4 +1332,330 @@ test('多品类共享十二槽位公平分流，其他品办完后空位即时�
   const out = await batch;
   assert.equal(out.companions.length, 14);
   assert.ok(rows.every(r => r.result === R.submitted));
+});
+
+test('已选片的编辑页卡点与超时暂停在冷却到期后无需外部 Codex 事件即可自动续跑，真资料冲突仍保持暂停', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-self-heal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const editorRow = {
+    category: '软膜', sheetId: '2VfYKk', row: 125, sequence: 124,
+    videoId: '1000338574', name: '软膜话题测试', publicationMode: '创建星图',
+    checked: true, aiGenerated: '是', status: '',
+  };
+  const mismatchRow = {
+    category: '抛光', sheetId: originalSheet, row: 131, sequence: 130,
+    videoId: '1000293249', name: '名称冲突测试', publicationMode: '已有星图', taskId: '7717204150266986523',
+    checked: true, aiGenerated: '是', status: '',
+  };
+  const missingModeRow = {
+    category: '抛光', sheetId: originalSheet, row: 148, sequence: 147,
+    videoId: '1000338600', name: '后补发布形式', publicationMode: '', taskId: '7716966117365366822',
+    checked: true, aiGenerated: '是', status: '',
+  };
+  const rows = [editorRow, mismatchRow, missingModeRow];
+  let clock = 0;
+  let editorPass = 0;
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'),
+    now: () => clock,
+    wait: async () => {},
+    readRows: () => rows.map(r => ({ ...r })),
+    authorized: () => true,
+    write: (row, val, sid) => { rows.find(item => item.sheetId === sid && item.row === row).result = val; },
+    workflow: {
+      execute: (_cmd, { identity }) => {
+        if (identity.videoId === editorRow.videoId) {
+          return {
+            next: 'video-ready',
+            receipts: { ordered: { taskId: '7717204512557858866' } },
+            pending: { stage: 'video-ready', attempt: { selected: true, orderId: '7717205199382937651', page: 'p3' } },
+          };
+        }
+        return { next: 'source-verified', receipts: {}, pending: null };
+      },
+    },
+    run: async ({ identity }) => {
+      if (identity.videoId === mismatchRow.videoId) {
+        throw new Error('红魔方成片名称与飞书登记不一致');
+      }
+      if (identity.videoId === missingModeRow.videoId) {
+        if (!identity.publicationMode) throw new Error('请为飞书第 148 行选择发布形式');
+        missingModeRow.status = '已投稿';
+        return { status: '已投稿' };
+      }
+      editorPass++;
+      if (editorPass <= 6) {
+        throw new Error('未找到唯一话题候选 #造物者软膜，请在编辑器确认后续跑');
+      }
+      editorRow.status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+
+  // 第 1 轮（含轮内重试）+ 1m + 5m 自动重试后进入暂停冷却，同时附带 verifiedSheet 与 recovery
+  for (const waitMinutes of [1, 5]) {
+    const [ev] = trigger.watch();
+    await trigger.processBatch(ev.id);
+    clock += waitMinutes * 60_000;
+  }
+  const [third] = trigger.watch();
+  const paused = await trigger.processRequest(third.id);
+  const detail = JSON.parse(paused.review.detail);
+  assert.equal(detail.recovery.action, 'resume');
+  assert.equal(detail.verifiedSheet.checked, true);
+  assert.equal(detail.automaticRetry, true);
+  // 冷却未到期时不会立即重排
+  assert.deepEqual(trigger.watch(), []);
+
+  // 即使后台 Codex 未回传恢复事件，15 分钟冷却到期后自动回炉办完；真名称冲突单仍保持硬停
+  clock += 15 * 60_000;
+  const [healed] = trigger.watch();
+  await trigger.processBatch(healed.id);
+  assert.equal(editorRow.status, '已投稿');
+  assert.equal(mismatchRow.status, '');
+  assert.deepEqual(trigger.watch(), []);
+
+  // 先勾选后补齐「发布形式」的行，补齐后无需取消重勾即可自动接单完成
+  missingModeRow.publicationMode = '已有星图';
+  const [modeReady] = trigger.watch();
+  assert.equal(modeReady.subject, 'row-148');
+  await trigger.processRequest(modeReady.id);
+  assert.equal(missingModeRow.status, '已投稿');
+});
+
+test('后台批次锁存活期间跳过飞书编辑推送自激唤醒，空闲审核巡检遵守三分钟节流', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-wake-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workerPath = join(dir, 'sheet-trigger.json.worker');
+  writeFileSync(workerPath, JSON.stringify({ pid: process.pid, role: 'batch' }));
+  assert.equal(isActiveBatchWorker(workerPath), true);
+  const skipped = await wakeWorkbook('飞书推送登记表编辑', {
+    enforceQuietHours: false,
+    workerPath,
+  });
+  assert.match(skipped.skipped, /批次正在运行/);
+
+  // watch 角色或已退出 PID 不阻塞编辑唤醒判定
+  writeFileSync(workerPath, JSON.stringify({ pid: process.pid, role: 'watch' }));
+  assert.equal(isActiveBatchWorker(workerPath), false);
+  writeFileSync(workerPath, JSON.stringify({ pid: 99999999, role: 'batch' }));
+  assert.equal(isActiveBatchWorker(workerPath), false);
+
+  const markerPath = join(dir, 'sheet-trigger.json.last-audit');
+  assert.equal(canRunIdlePublicationAudit(markerPath, 1000), true);
+  writeFileSync(markerPath, JSON.stringify({ ranAt: 1000 }));
+  assert.equal(canRunIdlePublicationAudit(markerPath, 1000 + idleAuditMinIntervalMs - 1), false);
+  assert.equal(canRunIdlePublicationAudit(markerPath, 1000 + idleAuditMinIntervalMs), true);
+});
+
+test('首轮确定性可恢复超时走三分钟本地冷却自愈免调 Codex，重复冷却失败与真异常升级 Codex', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-fast-cooldown-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const timeoutRow = {
+    category: '软膜', sheetId: '2VfYKk', row: 88, sequence: 87,
+    videoId: '1000338888', name: '三分钟自愈测试', publicationMode: '创建星图',
+    checked: true, aiGenerated: '是', status: '',
+  };
+  const conflictRow = {
+    category: '抛光', sheetId: originalSheet, row: 89, sequence: 88,
+    videoId: '1000338889', name: '真异常立即升级', publicationMode: '已有星图', taskId: '7717204150266986523',
+    checked: true, aiGenerated: '是', status: '',
+  };
+  let clock = 0;
+  let shouldFailTimeoutRow = true;
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'),
+    now: () => clock,
+    wait: async () => {},
+    readRows: () => [{ ...timeoutRow }, { ...conflictRow }],
+    authorized: () => true,
+    write: (row, val, sid) => {
+      const target = [timeoutRow, conflictRow].find(item => item.sheetId === sid && item.row === row);
+      if (target) target.result = val;
+    },
+    workflow: {
+      execute: (_cmd, { identity }) => identity.videoId === timeoutRow.videoId
+        ? { next: 'form-ready', receipts: { 'source-verified': {} }, pending: null }
+        : { next: 'source-verified', receipts: {}, pending: null },
+    },
+    run: async ({ identity }) => {
+      if (identity.videoId === conflictRow.videoId) {
+        throw new Error('红魔方成片名称与飞书登记不一致');
+      }
+      if (shouldFailTimeoutRow) {
+        throw new Error('page.waitForFunction timed out after 15000ms on page p2');
+      }
+      timeoutRow.status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+
+  // 跑完 1m + 5m 退避后进入第 1 次暂停冷却（3 分钟）
+  for (const mins of [1, 5]) {
+    const [ev] = trigger.watch();
+    await trigger.processRequest(ev.id);
+    clock += mins * 60_000;
+  }
+  const [third] = trigger.watch();
+  const firstPaused = await trigger.processRequest(third.id);
+  // 首轮确定性恢复不升级给 Codex CLI（省去 2 分钟大模型空转）
+  assert.equal(shouldEscalateReviewToCodex(firstPaused.review), false);
+
+  // 真资料冲突立即升级给 Codex CLI 报告人工
+  const [conflictEv] = trigger.watch();
+  const conflictPaused = await trigger.processRequest(conflictEv.id);
+  assert.equal(shouldEscalateReviewToCodex(conflictPaused.review), true);
+
+  // 3 分钟冷却到期后自动出队；若再次耗尽进入第 2 次冷却，则升级 Codex CLI
+  clock += 3 * 60_000;
+  const [autoResumed] = trigger.watch();
+  assert.equal(autoResumed.subject, 'row-88');
+  for (const mins of [1, 5]) {
+    const [ev] = trigger.watch();
+    await trigger.processRequest(ev.id);
+    clock += mins * 60_000;
+  }
+  const [secondExhausted] = trigger.watch();
+  const secondPaused = await trigger.processRequest(secondExhausted.id);
+  assert.equal(shouldEscalateReviewToCodex(secondPaused.review), true);
+
+  // 第 2 次冷却（15 分钟）到期后页面恢复正常，仍能自愈办完
+  shouldFailTimeoutRow = false;
+  clock += 15 * 60_000;
+  const [healed] = trigger.watch();
+  await trigger.processRequest(healed.id);
+  assert.equal(timeoutRow.status, '已投稿');
+});
+
+test('十二并发满槽运行期间暂停无槽位空轮询，任一槽位释放后即时补单', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-no-full-slot-poll-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rows = Array.from({ length: 3 }, (_, i) => ({
+    category: '软膜', sheetId: '2VfYKk', row: i + 2, sequence: i + 1,
+    videoId: String(1000999000 + i), name: `满槽防空轮询${i}`,
+    publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  }));
+  let reads = 0;
+  const entered = rows.map(() => Promise.withResolvers());
+  const releases = rows.map(() => Promise.withResolvers());
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'),
+    maxConcurrency: 2,
+    pollInterval: 10,
+    readRows: () => { reads++; return rows.map(r => ({ ...r })); },
+    authorized: () => true,
+    write: (row, val) => { rows.find(r => r.row === row).result = val; },
+    run: async ({ identity }) => {
+      const idx = rows.findIndex(r => r.videoId === identity.videoId);
+      entered[idx].resolve();
+      await releases[idx].promise;
+      rows[idx].status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [ev] = trigger.watch();
+  const batchPromise = trigger.processBatch(ev.id);
+  await Promise.all([entered[0].promise, entered[1].promise]);
+  const readsAtFullCapacity = reads;
+  await new Promise(resolve => setTimeout(resolve, 60));
+  // 满槽且无待刷新的过程进度时，即使经过 6 个 pollInterval 也不发起无意义的飞书全表读取
+  assert.equal(reads, readsAtFullCapacity);
+  releases[0].resolve();
+  await entered[2].promise;
+  releases[1].resolve();
+  releases[2].resolve();
+  await batchPromise;
+  assert.ok(rows.every(r => r.result === R.submitted));
+});
+
+test('红魔方查无成片ID与同表已投重复成片直接在飞书触发结果列写明具体错误原因，且跨表同步跳过历史已占用任务ID', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-explicit-sheet-errors-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const postedRow = {
+    category: '软膜', sheetId: '2VfYKk', row: 87, sequence: 86,
+    videoId: '1000337845', name: '261208 李淳晶【LH组】砸场子',
+    publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '结果公示中', result: R.submitted,
+  };
+  const duplicateRow = {
+    category: '软膜', sheetId: '2VfYKk', row: 142, sequence: 141,
+    videoId: '1000337845', name: '261208 李淳晶【LH组】砸场子',
+    publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  };
+  const missingIdRow = {
+    category: '软膜', sheetId: '2VfYKk', row: 161, sequence: 160,
+    videoId: '1000339080', name: '12.9-【XZ组】-之琦-补药讨厌老婆促',
+    publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  };
+  const rows = [postedRow, duplicateRow, missingIdRow];
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'),
+    readRows: () => rows.map(r => ({ ...r })),
+    authorized: () => true,
+    write: (rowNum, val) => { rows.find(r => r.row === rowNum).result = val; },
+    run: async ({ identity }) => {
+      if (identity.videoId === '1000339080') {
+        throw new Error('红魔方按成片 ID 未返回唯一匹配：查无成片ID 1000339080');
+      }
+      throw new Error('duplicate row should not invoke browser run');
+    },
+  });
+
+  const [ev1] = trigger.watch();
+  await trigger.processRequest(ev1.id);
+  const [ev2] = trigger.watch();
+  await trigger.processRequest(ev2.id);
+
+  assert.equal(duplicateRow.result, '已暂停｜成片ID 1000337845 与本表第87行重复（结果公示中）');
+  assert.equal(missingIdRow.result, '已暂停｜红魔方查无成片ID 1000339080，请核对成片ID');
+
+  // sharedTaskSlot 遇到历史已占用任务 ID 时直接拒绝重复同步
+  const table = [
+    ['品类', '红魔方成片 ID', '成片名称', '发布形式', '星图任务 ID', '抖音订单 ID', '流程状态', '触发结果'],
+    ['抛光', '1000313756', '待配任务视频', '已有星图', '', '', '', R.waitingId],
+  ];
+  assert.equal(sharedTaskSlot(table, '抛光', '7716965487200747530', new Set(['7716965487200747530'])), null);
+  assert.equal(sharedTaskSlot(table, '抛光', '7717280149774925851', new Set(['7716965487200747530']))?.row, 2);
+});
+
+test('合并后单列「流程状态」（移除独立触发结果列并预留卡审截图列）全生命周期无损投射、次日额度唤醒与跨表分单兼容', async () => {
+  const { formatUnifiedLifecycleCell, parseRegistrationTable, projectUnifiedLifecycleCell } = await import('./registration.mjs');
+
+  const unifiedHeader = [
+    '序号', '填表时间', '品类', '红魔方成片 ID', '成片名称', '指定标题',
+    '是否含AI生成', '发布形式', '启动星图', '星图任务 ID', '抖音订单 ID', '流程状态', '卡审截图',
+  ];
+
+  // 1. 各阶段单元格投射验证
+  assert.deepEqual(projectUnifiedLifecycleCell(''), { status: '', result: '' });
+  assert.deepEqual(projectUnifiedLifecycleCell(R.enroll), { status: '', result: R.enroll });
+  assert.deepEqual(projectUnifiedLifecycleCell('已暂停｜红魔方查无成片ID 1000339080，请核对成片ID'), {
+    status: '',
+    result: '已暂停｜红魔方查无成片ID 1000339080，请核对成片ID',
+  });
+  assert.deepEqual(projectUnifiedLifecycleCell('待发布'), { status: '待发布', result: R.publish });
+  assert.deepEqual(projectUnifiedLifecycleCell(`待发布｜${R.dailyLimit}`), { status: '待发布', result: R.dailyLimit });
+  assert.deepEqual(projectUnifiedLifecycleCell(`待发布｜${R.queued}`), { status: '待发布', result: R.queued });
+  assert.deepEqual(projectUnifiedLifecycleCell('客户确认中'), { status: '客户确认中', result: R.submitted });
+  assert.deepEqual(projectUnifiedLifecycleCell('被拒绝（审核未通过）'), { status: '被拒绝（审核未通过）', result: R.rejected });
+  assert.deepEqual(projectUnifiedLifecycleCell('被拒绝｜客服未通过（资质不符）'), { status: '被拒绝｜客服未通过（资质不符）', result: R.rejected });
+
+  // 2. 格式化回写保护：待发布前缀不丢失，终态审核进展不被「完成｜已投稿」覆盖
+  assert.equal(formatUnifiedLifecycleCell('', R.queued), R.queued);
+  assert.equal(formatUnifiedLifecycleCell('待发布', R.dailyLimit), `待发布｜${R.dailyLimit}`);
+  assert.equal(formatUnifiedLifecycleCell('待发布', R.queued), `待发布｜${R.queued}`);
+  assert.equal(formatUnifiedLifecycleCell('客户确认中', R.submitted), '客户确认中');
+  assert.equal(formatUnifiedLifecycleCell('被拒绝（审核未通过）', R.rejected), '被拒绝（审核未通过）');
+
+  // 3. parseRegistrationTable 与 sharedTaskSlot 在无「触发结果」列的新表头下正常解析和分配槽位
+  const tableValues = [
+    unifiedHeader,
+    [1, '12.9', '抛光', '1000293249', '1020 朱嘉怡 毛孔吸尘器', '', '是', '已有星图', 1, '7717204150266986523', '7717311855601156106', `待发布｜${R.dailyLimit}`, ''],
+    [2, '12.9', '抛光', '1000339999', '待分配任务成片', '', '是', '已有星图', 1, '', '', R.waitingId, ''],
+  ];
+  const parsed = parseRegistrationTable(tableValues);
+  assert.equal(parsed.rows[0].status, '待发布');
+  assert.equal(parsed.rows[0].unifiedResult, R.dailyLimit);
+  assert.equal(parsed.rows[1].status, '');
+  assert.equal(parsed.rows[1].unifiedResult, R.waitingId);
+  assert.equal(sharedTaskSlot(tableValues, '抛光', '7717999999999999999')?.row, 3);
 });

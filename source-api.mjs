@@ -5,7 +5,7 @@ import { existsSync, lstatSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { videoIdFrom } from './registration.mjs';
+import { isTriggerSheet, originalSheet, videoIdFrom } from './registration.mjs';
 
 const exec = promisify(execFile);
 const downloader = fileURLToPath(new URL('./source-api.py', import.meta.url));
@@ -36,14 +36,27 @@ function formatApiError(error, fallback) {
     ? message : fallback);
 }
 
+export async function resolveApiVideoByName(name, maxPages = 15) {
+  if (typeof name !== 'string' || !name.trim()) return null;
+  try {
+    const { stdout } = await exec(executable('python'), [
+      '-B', downloader, '--resolve-by-name', name.trim(), String(maxPages),
+    ], { timeout: 30_000, maxBuffer: 64 * 1024 });
+    const parsed = JSON.parse(stdout);
+    return /^\d+$/.test(parsed?.videoId ?? '') ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyApiSource(record) {
-  const { name, category, sheetId } = record.identity;
+  const { name, sheetId } = record.identity;
   const videoId = videoIdFrom(record.identity.videoId);
-  const allowEyeCorrection = sheetId === sheets.眼膜 && category === '眼膜';
+  const allowNameCorrection = isTriggerSheet(sheetId ?? originalSheet) && !record.hasDuplicateSheetVideoId;
   let result;
   try {
     const { stdout } = await exec(executable('python'), [
-      '-B', downloader, '--verify-only', videoId, name, allowEyeCorrection ? '1' : '0',
+      '-B', downloader, '--verify-only', videoId, name ?? '', allowNameCorrection ? '1' : '0',
     ], { timeout: 45_000, maxBuffer: 64 * 1024 });
     result = JSON.parse(stdout);
   } catch (error) {
@@ -60,16 +73,17 @@ export async function verifyApiSource(record) {
   };
 }
 
-export async function fetchApiSource(record) {
-  const { name, category, sheetId } = record.identity;
+export async function fetchApiSource(record, { signal } = {}) {
+  const { name, sheetId } = record.identity;
   const videoId = videoIdFrom(record.identity.videoId);
-  const allowEyeCorrection = sheetId === sheets.眼膜 && category === '眼膜';
+  const allowNameCorrection = isTriggerSheet(sheetId ?? originalSheet) && !record.hasDuplicateSheetVideoId;
   let result;
   try {
-    const { stdout } = await exec(executable('python'), ['-B', downloader, videoId, name,
-      allowEyeCorrection ? '1' : '0', directory], { timeout: 8 * 60_000, maxBuffer: 64 * 1024 });
+    const { stdout } = await exec(executable('python'), ['-B', downloader, videoId, name ?? '',
+      allowNameCorrection ? '1' : '0', directory], { timeout: 8 * 60_000, maxBuffer: 64 * 1024, signal });
     result = JSON.parse(stdout);
   } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
     throw formatApiError(error, '红魔方 API 取片未完成，请核对后台运行环境后续办');
   }
   if (result.videoId !== videoId) throw new Error('红魔方 API 返回的成片 ID 与本单不符');
@@ -81,7 +95,7 @@ export async function fetchApiSource(record) {
   return receipt;
 }
 
-export async function ensureApiSourceFile(receipt, record) {
+export async function ensureApiSourceFile(receipt, record, { signal } = {}) {
   if (receipt?.apiFile) {
     try {
       resolveApiSource(receipt);
@@ -96,7 +110,7 @@ export async function ensureApiSourceFile(receipt, record) {
       const { stdout } = await exec(executable('python'), [
         '-B', downloader, '--download-url', videoId,
         receipt.apiMedia.url, receipt.apiMedia.extension, String(receipt.apiMedia.bytes), directory,
-      ], { timeout: 8 * 60_000, maxBuffer: 64 * 1024 });
+      ], { timeout: 8 * 60_000, maxBuffer: 64 * 1024, signal });
       const downloaded = JSON.parse(stdout);
       if (downloaded.videoId === videoId) {
         const upgraded = {
@@ -107,11 +121,12 @@ export async function ensureApiSourceFile(receipt, record) {
         resolveApiSource(upgraded);
         return upgraded;
       }
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
       // Fall back to full metadata+download resolution if the prechecked URL expired.
     }
   }
-  return fetchApiSource(record);
+  return fetchApiSource(record, { signal });
 }
 
 export function removeApiSource(receipt) {

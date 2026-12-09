@@ -1,5 +1,5 @@
 import { accountFor } from './category.mjs';
-import { button, check, customerDetailPath, draftFingerprint, exactText, hasPath, managedPage,
+import { button, check, customerDetailPath, draftFingerprint, ensureCustomerSession, exactText, hasPath, managedPage,
   openCreatorTask, openDetail, readCustomerTask, recoverTabs, snapshot, taskListPath, visible, xingtuOrigin } from './browser.mjs';
 import { fillQianchuanAccounts, prepareTaskForm, verifyQianchuanAccounts } from './task-form.mjs';
 
@@ -9,13 +9,46 @@ const budgetSelector = 'input[placeholder="请输入本次预算金额，仅支�
 const orderFilter = '只看未下单的达人';
 const creatorSearch = 'input[placeholder="点击输入星图ID"]';
 
-function readSearchResults(title) {
-  if (document.querySelector('input[placeholder="请输入任务ID/名称"]')?.value.trim() !== title) return null;
-  const text = document.body.innerText;
-  const total = text.match(/共\s*(\d+)\s*条/);
-  const rows = [...text.matchAll(/^([^\n]+)\n\s*任务ID\s*[：:]\s*(\d+)\s*$/gm)];
-  if (total?.[1] === '0' && text.includes('暂无任务')) return { ids: [] };
-  if (!total || !rows.length || Number(total[1]) !== rows.length || rows.some(row => !row[1].trim().includes(title))) return null;
+function searchQueryForTitle(title) {
+  const chars = [...String(title ?? '')];
+  return chars.length > 18 ? chars.slice(-18).join('').trim() : String(title ?? '');
+}
+
+function readSearchResults(arg) {
+  const title = typeof arg === 'string' ? arg : arg.title;
+  const query = typeof arg === 'string' ? arg : arg.query;
+  if (document.querySelector('input[placeholder="请输入任务ID/名称"]')?.value.trim() !== query) return null;
+  const text = document.body.innerText ?? '';
+  const fullText = document.body.textContent || text;
+  const total = text.match(/共\s*(\d+)\s*条/) ?? fullText.match(/共\s*(\d+)\s*条/);
+  if (total?.[1] === '0' && (text.includes('暂无任务') || fullText.includes('暂无任务'))) return { ids: [] };
+  const bodyRows = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('.el-table__body-wrapper tr.el-table__row')]
+    : [];
+  let rows;
+  if (bodyRows.length) {
+    rows = bodyRows.flatMap(tr => {
+      const nameNode = tr.querySelector('.demand-name span, .demand-name, .task-title');
+      const name = nameNode?.textContent?.trim();
+      const id = tr.querySelector('.task-id')?.textContent?.match(/任务ID\s*[：:]\s*(\d+)/)?.[1];
+      return name && id ? [[null, name, id]] : [];
+    });
+  } else {
+    const rawMatches = [...text.matchAll(/^([^\n]+)\n\s*任务ID\s*[：:]\s*(\d+)\s*$/gm)];
+    const seen = new Set();
+    rows = rawMatches.filter(row => {
+      const key = `${row[1].trim()}:${row[2]}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+  if (!total || !rows.length || rows.some(row => !row[1].trim().includes(query))) return null;
+  const totalCount = Number(total[1]);
+  const pageMatchesTotal = query === title
+    ? totalCount === rows.length
+    : (totalCount <= 10 ? totalCount === rows.length : rows.length >= 10);
+  if (!pageMatchesTotal) return null;
   return { ids: rows.filter(row => row[1].trim() === title).map(row => row[2]) };
 }
 
@@ -28,20 +61,51 @@ async function findPublishedTask(task, title, knownId, lookup, verifyAccount = f
     const list = !lookup && (await task.tabs()).find(tab => hasPath(tab.url, xingtuOrigin, taskListPath));
     const page = lookup ?? (list ? await managedPage(task, list) : await task.newPage());
     try {
-      await page.goto(xingtuOrigin + taskListPath);
-      await page.waitForSelector(listSearch, visible);
-      if (verifyAccount) {
-        await page.waitForFunction(() => document.body.innerText.includes('沃虎星图-厦门植之物商贸有限公司') &&
-          /\b1783082009904138\b/.test(document.body.innerText), undefined, { timeout: visible.timeout });
+      try {
+        await page.goto(xingtuOrigin + taskListPath);
+      } catch (error) {
+        if (!/goto timed out.*waiting for load/i.test(error?.message ?? '')) throw error;
       }
-      await page.waitForFunction(() => /任务ID\s*[：:]\s*\d+|暂无任务/.test(document.body.innerText), undefined, { timeout: visible.timeout });
-      await page.fill(listSearch, title);
+      await ensureCustomerSession(page, xingtuOrigin + taskListPath);
+      await page.waitForSelector(listSearch, visible);
+      try {
+        await page.waitForFunction(() => {
+          const text = document.body.innerText ?? '';
+          const fullText = document.body.textContent || text;
+          if (text.includes('权限不足，请切换身份') || text.includes('尚未完成全部资质认证')) return 'ROLE_MISMATCH';
+          return /任务ID\s*[：:]\s*\d+|暂无任务/.test(fullText) ? true : false;
+        }, undefined, { timeout: visible.timeout });
+      } catch (error) {
+        await ensureCustomerSession(page, xingtuOrigin + taskListPath);
+        throw error;
+      }
+      if (await page.evaluate(() => {
+        const text = document.body?.innerText ?? '';
+        return text.includes('权限不足，请切换身份') || text.includes('尚未完成全部资质认证');
+      })) {
+        await ensureCustomerSession(page, xingtuOrigin + taskListPath);
+        await page.waitForSelector(listSearch, visible);
+      }
+      if (verifyAccount) {
+        await page.waitForFunction(() => (document.body.textContent || document.body.innerText).includes('沃虎星图-厦门植之物商贸有限公司') &&
+          /\b1783082009904138\b/.test(document.body.textContent || document.body.innerText), undefined, { timeout: visible.timeout });
+      }
+      await page.waitForFunction(() => /任务ID\s*[：:]\s*\d+|暂无任务/.test(document.body.textContent || document.body.innerText), undefined, { timeout: visible.timeout });
+      const query = searchQueryForTitle(title);
+      const searchTarget = query === title ? title : { query, title };
+      await page.fill(listSearch, query);
       await page.press(listSearch, 'Enter');
-      await page.waitForFunction(readSearchResults, title, { timeout: visible.timeout });
-      let results = await page.evaluate(readSearchResults, title);
+      if (typeof page.evaluate === 'function') {
+        await page.evaluate(() => {
+          const input = document.querySelector('input[placeholder="请输入任务ID/名称"]');
+          input?.parentElement?.querySelector('.i-icon-xt-icon-search-plus')?.click();
+        });
+      }
+      await page.waitForFunction(readSearchResults, searchTarget, { timeout: visible.timeout });
+      let results = await page.evaluate(readSearchResults, searchTarget);
       if (!results) {
-        await page.waitForFunction(readSearchResults, title, { timeout: visible.timeout });
-        results = await page.evaluate(readSearchResults, title);
+        await page.waitForFunction(readSearchResults, searchTarget, { timeout: visible.timeout });
+        results = await page.evaluate(readSearchResults, searchTarget);
       }
       check(results && results.ids.length <= 1, '任务管理存在多个同名任务，或搜索结果已变化');
       [knownId] = results.ids;
@@ -83,10 +147,13 @@ export async function prepareCustomerTask(task, record, { discardFailedForm = fa
   const reference = prior ? reserved.lookup : null;
   let keepPages = false;
   try {
-    const existing = await findPublishedTask(task, record.taskTitle, knownTask, reference ?? reserved?.lookup);
+    const lookupPage = reference ?? reserved?.lookup;
+    const formPage = reference ?? reserved?.form;
+    const existing = await findPublishedTask(task, record.taskTitle, knownTask, lookupPage);
     if (existing) return { status: 'existing-task', name: existing.title, taskId: existing.taskId, budget: 10000, minimum: 300, maximum: 301 };
     const form = await prepareTaskForm(task, { name: record.taskTitle, category: record.identity.category,
-      registrationRow: record.row, discardFailedForm, formPage: reference ?? reserved?.form });
+      registrationRow: record.row, discardFailedForm, formPage,
+      alreadyOnTaskList: Boolean(!knownTask && lookupPage && lookupPage === formPage) });
     if (automatic) form.fingerprint = await draftFingerprint(reference ?? reserved.form);
     if (prior) {
       const original = task.page(prior.label);
@@ -363,4 +430,209 @@ export async function orderFromCustomer(task, record, { commit, beforeCommit, cl
     check(final?.ordered, '已提交下单，需回读同一达人确认结果');
   });
   return receipt();
+}
+
+export function readCommercialPreAudit(drawerText = '') {
+  const text = String(drawerText ?? '');
+  const match = text.match(/巨量千川预审\s*\n\s*([^\n]+)(?:\n([\s\S]*?))?(?=\n巨量千川品牌广告审核|\n视频确认结果|\n视频内容|$)/);
+  if (!match) return { state: 'unknown', headline: '', detail: '' };
+  const headline = match[1].trim();
+  const detail = (match[2] ?? '').replace(/\s+/g, ' ').trim();
+  if (/未通过|不通过|拒绝/.test(headline)) {
+    const summary = (detail || headline).replace(/^您好[，,]\s*/, '').slice(0, 160);
+    return { state: 'rejected', headline, detail, reason: `千川预审未通过：${summary}` };
+  }
+  if (headline.includes('预审通过')) {
+    return { state: 'passed', headline, detail };
+  }
+  return { state: 'pending', headline, detail };
+}
+
+export function customerDeliveryRowState({ creator, clickConfirm = false, clickDetail = false } = {}) {
+  const tables = [...document.querySelectorAll('.el-table')].filter(table => table.getClientRects().length > 0);
+  const matches = [];
+  for (const table of tables) {
+    const leftRows = [...table.querySelectorAll('.el-table__fixed tbody tr')];
+    const bodyRows = [...table.querySelectorAll('.el-table__body-wrapper tbody tr')];
+    const rightRows = [...table.querySelectorAll('.el-table__fixed-right tbody tr')];
+    const count = Math.max(bodyRows.length, leftRows.length);
+    for (let i = 0; i < count; i++) {
+      const creatorSource = leftRows[i]?.innerText || bodyRows[i]?.innerText || '';
+      const creatorLines = creatorSource.split('\n').map(line => line.trim()).filter(Boolean);
+      if (creatorLines.includes(creator)) {
+        matches.push({ leftRow: leftRows[i], bodyRow: bodyRows[i], rightRow: rightRows[i] });
+      }
+    }
+  }
+  if (!matches.length) return { found: false };
+  if (matches.length > 1) return { found: true, ambiguous: true };
+  const { bodyRow, rightRow } = matches[0];
+  const bodyText = (bodyRow?.innerText ?? '').replace(/\s+/g, ' ').trim();
+  const rightText = (rightRow?.innerText ?? '').replace(/\s+/g, ' ').trim();
+  if (clickDetail) {
+    const detailBtn = [...(bodyRow?.querySelectorAll('button, a, span, [role="button"]') ?? [])]
+      .find(el => el.innerText?.trim() === '查看详情' && el.getClientRects().length > 0);
+    const itemId = bodyText.match(/视频ID[：:]\s*(\d+)/)?.[1] ?? null;
+    if (detailBtn) detailBtn.click();
+    return { found: true, detailClicked: Boolean(detailBtn), itemId, bodyText };
+  }
+  if (bodyText.includes('待您确认视频')) {
+    const container = rightRow ?? bodyRow;
+    const btn = [...(container?.querySelectorAll('button, [role="button"]') ?? [])]
+      .find(el => el.innerText?.trim() === '确认视频' && el.getClientRects().length > 0);
+    if (clickConfirm && btn) {
+      btn.click();
+      return { found: true, state: 'pending-confirm', canConfirm: true, clicked: true };
+    }
+    return { found: true, state: 'pending-confirm', canConfirm: Boolean(btn), clicked: false };
+  }
+  if (/已完成发布|待视频发布|视频已结算/.test(bodyText) || /待视频发布|视频投广|取消合作/.test(rightText)) {
+    return { found: true, state: 'already-confirmed', bodyText };
+  }
+  return { found: true, state: 'other', bodyText };
+}
+
+async function inspectCustomerRowPreAudit(page, creator) {
+  await page.evaluate(() => {
+    for (const closeBtn of document.querySelectorAll('.el-drawer__close-btn, .el-dialog__headerbtn')) {
+      if (closeBtn.getClientRects().length > 0) closeBtn.click();
+    }
+  });
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
+    .some(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审')),
+  undefined, { timeout: 5000 }).catch(() => {});
+  const opened = await page.evaluate(customerDeliveryRowState, { creator, clickDetail: true });
+  if (!opened?.found || !opened.detailClicked) return { state: 'unknown', headline: '', detail: '' };
+  const expectedItemId = opened.itemId ?? '';
+  await page.waitForFunction(itemId => [...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
+    .some(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审') &&
+      (!itemId || el.innerText.includes(itemId))),
+  expectedItemId, { timeout: 8000 }).catch(() => {});
+  if (typeof page.waitForTimeout === 'function') await page.waitForTimeout(200);
+  const drawerText = await page.evaluate(itemId => {
+    const drawer = [...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
+      .find(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审') &&
+        (!itemId || el.innerText.includes(itemId)));
+    return drawer?.innerText ?? '';
+  }, expectedItemId);
+  await page.evaluate(() => {
+    for (const closeBtn of document.querySelectorAll('.el-drawer__close-btn, .el-dialog__headerbtn')) {
+      if (closeBtn.getClientRects().length > 0) closeBtn.click();
+    }
+  });
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
+    .some(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审')),
+  undefined, { timeout: 5000 }).catch(() => {});
+  return readCommercialPreAudit(drawerText);
+}
+
+export async function confirmCustomerTaskDeliveries(page, { taskId, creators = [] } = {}) {
+  check(/^\d+$/.test(taskId ?? ''), '客户确认视频需要完整的数字任务 ID');
+  const uniqueCreators = [...new Set(creators.filter(Boolean))];
+  const outcomes = new Map();
+  if (!uniqueCreators.length) return outcomes;
+
+  const targetUrl = customerUrl(taskId).href;
+  try {
+    await page.goto(targetUrl);
+  } catch (error) {
+    if (!/goto timed out.*waiting for load/i.test(error?.message ?? '')) throw error;
+  }
+  await ensureCustomerSession(page, targetUrl);
+  await page.waitForFunction(id => {
+    const text = document.body?.innerText ?? '';
+    return new RegExp(`任务ID\\s*[：:]?\\s*${id}(?!\\d)`).test(text) && text.includes('达人交付情况');
+  }, taskId, { timeout: 25000 });
+  check(hasPath(await page.url(), xingtuOrigin, customerDetailPath + taskId), '客户确认视频页面的任务 ID 与本单不符');
+
+  await page.click('css=[role="tab"]:has-text("达人交付情况") >> nth=0', { label: '切换到 达人交付情况' });
+  await page.waitForFunction(() => {
+    const text = document.body?.innerText ?? '';
+    if (!text.includes('达人交付状态') || text.includes('加载中')) return false;
+    const hasRows = [...document.querySelectorAll('.el-table')]
+      .some(table => table.getClientRects().length > 0 && table.querySelectorAll('.el-table__body-wrapper tbody tr').length > 0);
+    return hasRows || /暂无数据|共\s*0\s*条/.test(text);
+  }, undefined, { timeout: 15000 });
+  if (typeof page.waitForTimeout === 'function') await page.waitForTimeout(400);
+
+  for (const creator of uniqueCreators) {
+    const inspected = await page.evaluate(customerDeliveryRowState, { creator, clickConfirm: false });
+    if (!inspected?.found) {
+      outcomes.set(creator, { status: 'not-found' });
+      continue;
+    }
+    if (inspected.ambiguous) {
+      outcomes.set(creator, { status: 'ambiguous' });
+      continue;
+    }
+    if (!['pending-confirm', 'already-confirmed'].includes(inspected.state)) {
+      outcomes.set(creator, { status: inspected.state ?? 'other' });
+      continue;
+    }
+
+    // Gate: ALWAYS verify 商业审核 -> 巨量千川预审 === 预审通过 before confirming!
+    const preAudit = await inspectCustomerRowPreAudit(page, creator);
+    if (preAudit.state === 'rejected') {
+      outcomes.set(creator, { status: 'commercial-rejected', reason: preAudit.reason });
+      continue;
+    }
+    if (preAudit.state !== 'passed') {
+      outcomes.set(creator, { status: 'commercial-pending', headline: preAudit.headline });
+      continue;
+    }
+
+    if (inspected.state === 'already-confirmed') {
+      outcomes.set(creator, { status: 'already-confirmed', commercialPassed: true });
+      continue;
+    }
+
+    const rowState = await page.evaluate(customerDeliveryRowState, { creator, clickConfirm: true });
+    if (rowState?.state !== 'pending-confirm' || !rowState.clicked) {
+      outcomes.set(creator, { status: rowState?.state ?? 'other' });
+      continue;
+    }
+
+    await page.waitForFunction(() => [...document.querySelectorAll('.el-dialog')]
+      .some(dialog => dialog.getClientRects().length > 0 && dialog.innerText.includes('确认视频后将按设定的视频发布方式发布')),
+    undefined, { timeout: 10000 });
+
+    const submitted = await page.evaluate(() => {
+      const dialog = [...document.querySelectorAll('.el-dialog')]
+        .find(el => el.getClientRects().length > 0 && el.innerText.includes('确认视频后将按设定的视频发布方式发布'));
+      if (!dialog) return false;
+      const immediateLabel = [...dialog.querySelectorAll('label')]
+        .find(label => label.innerText.trim().includes('确认视频后立即发布'));
+      const isChecked = immediateLabel?.classList.contains('is-checked') || immediateLabel?.querySelector('input')?.checked;
+      if (immediateLabel && !isChecked) immediateLabel.click();
+      const confirmBtn = [...dialog.querySelectorAll('button.el-button--primary')]
+        .find(btn => btn.innerText.trim() === '确认视频' && btn.getClientRects().length > 0);
+      if (!confirmBtn) return false;
+      confirmBtn.click();
+      return true;
+    });
+    check(submitted, '确认视频弹窗未找到提交按钮');
+
+    await page.waitForFunction(targetCreator => {
+      const tables = [...document.querySelectorAll('.el-table')].filter(table => table.getClientRects().length > 0);
+      for (const table of tables) {
+        const leftRows = [...table.querySelectorAll('.el-table__fixed tbody tr')];
+        const bodyRows = [...table.querySelectorAll('.el-table__body-wrapper tbody tr')];
+        const rightRows = [...table.querySelectorAll('.el-table__fixed-right tbody tr')];
+        const count = Math.max(bodyRows.length, leftRows.length);
+        for (let i = 0; i < count; i++) {
+          const creatorSource = leftRows[i]?.innerText || bodyRows[i]?.innerText || '';
+          const creatorLines = creatorSource.split('\n').map(line => line.trim()).filter(Boolean);
+          if (!creatorLines.includes(targetCreator)) continue;
+          const bodyText = (bodyRows[i]?.innerText ?? '').replace(/\s+/g, ' ').trim();
+          const rightText = (rightRows[i]?.innerText ?? '').replace(/\s+/g, ' ').trim();
+          return !bodyText.includes('待您确认视频') &&
+            (/已完成发布|待视频发布|视频已结算/.test(bodyText) || /待视频发布|视频投广/.test(rightText));
+        }
+      }
+      return false;
+    }, creator, { timeout: 12000 });
+
+    outcomes.set(creator, { status: 'confirmed', commercialPassed: true });
+  }
+  return outcomes;
 }

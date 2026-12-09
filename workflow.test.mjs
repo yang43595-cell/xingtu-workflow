@@ -423,7 +423,7 @@ test('已投稿旧草稿可按同达人保存过的页签识别，保留待续�
   assert.deepEqual(closed, ['p83', 'p87']);
 });
 
-test('审核作品按完整文案和时间定位，重复文案或不同订单不写回', () => {
+test('审核作品按完整文案和时间定位，重复文案或不同订单不写回，被拒后重传优先认领最新作品卡', () => {
   const caption = '同单作品 #护肤';
   const work = { caption, time: '2026-12-08 00:21:58', status: '平台审核拒绝', orderIds: [] };
   const old = { ...work, time: '2026-12-07 23:21:58' };
@@ -431,6 +431,27 @@ test('审核作品按完整文案和时间定位，重复文案或不同订单�
   assert.equal(matchReviewWork([old, work], { caption, time: work.time, orderId }), work);
   assert.equal(matchReviewWork([{ ...work, orderIds: ['123'] }], { caption, orderId }), null);
   assert.equal(matchReviewWork([{ ...work, caption: '同单作品 #面膜' }], { caption, orderId }), null);
+
+  // 被拒后网页手动重传：星图保留旧被拒卡并新增同文案新卡时，即使回执仍是旧时间戳也应认领新卡
+  const reuploadedApproved = { caption, time: '2026-12-08 18:21:27', status: '结果公示中', orderIds: [] };
+  const initialRejected = { caption, time: '2026-12-08 15:03:35', status: '平台审核拒绝', orderIds: [] };
+  assert.equal(
+    matchReviewWork([reuploadedApproved, initialRejected], { caption, time: initialRejected.time, orderId }),
+    reuploadedApproved,
+  );
+  assert.equal(
+    matchReviewWork([reuploadedApproved, initialRejected], { caption, orderId }),
+    reuploadedApproved,
+  );
+
+  // 单任务单达人唯一订单下，被拒后手动改文案重传也应认领更新的作品卡
+  const editedCaptionApproved = { caption: '改后新文案 #护肤', time: '2026-12-08 19:00:00', status: '审核通过', orderIds: [] };
+  assert.equal(
+    matchReviewWork([editedCaptionApproved, initialRejected], {
+      caption, time: initialRejected.time, orderId, singleTaskOrder: true,
+    }),
+    editedCaptionApproved,
+  );
 });
 
 test('审核复查等到拿到拒绝原因才更新同单飞书状态，更新后不重复写', async context => {
@@ -1742,8 +1763,8 @@ test('整单在初查中断时回收本单详情及导航失败的空白页，�
   assert.deepEqual(closed.sort(), ['p1', 'p2']);
 });
 
-test('客户侧六并发、视频上传推流六并发信号量与同达人发布互斥保底三秒错峰', async () => {
-  assert.equal(customerConcurrencyLimit, 6);
+test('客户侧三并发、视频上传推流六并发信号量与同达人发布互斥保底三秒错峰', async () => {
+  assert.equal(customerConcurrencyLimit, 3);
   assert.equal(uploadConcurrencyLimit, 6);
   assert.equal(defaultCreatorPublishIntervalMs, 3000);
   let clock = 10_000;
@@ -1752,18 +1773,21 @@ test('客户侧六并发、视频上传推流六并发信号量与同达人发�
     now: () => clock,
     wait: async ms => { waited.push(ms); clock += ms; },
   });
-  for (const acquire of [session.acquireCustomerSlot, session.acquireUploadSlot]) {
-    const six = await Promise.all(Array.from({ length: 6 }, () => acquire()));
-    let seventhEntered = false;
-    const seventh = acquire().then(release => {
-      seventhEntered = true;
+  for (const [acquire, limit] of [
+    [session.acquireCustomerSlot, 3],
+    [session.acquireUploadSlot, 6],
+  ]) {
+    const held = await Promise.all(Array.from({ length: limit }, () => acquire()));
+    let nextEntered = false;
+    const next = acquire().then(release => {
+      nextEntered = true;
       return release;
     });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(seventhEntered, false);
-    six.pop()();
-    (await seventh)();
-    six.forEach(release => release());
+    assert.equal(nextEntered, false);
+    held.pop()();
+    (await next)();
+    held.forEach(release => release());
   }
 
   const order = [];
@@ -2500,12 +2524,16 @@ test('批量审核巡检修复历史过渡态误停、支持无本地回执表�
   context.after(() => rmSync(dir, { recursive: true, force: true }));
   const reviewPath = join(dir, 'publication-review.json');
 
-  // 1) 旧版只存了 { terminal: true } 或过渡态 "待客户审核/审核通过" 的记录不视为真正终态，会重新复查抓出后置拒审
+  // 1) 旧版只存了 { terminal: true } 或过渡态 "待客户审核/审核通过" 的记录不视为真正终态；被拒单在 7 天窗口内保持低频复查，超期才封存
   assert.equal(isConfirmedTerminalAudit({ nextAt: 100, terminal: true }), false);
   assert.equal(isConfirmedTerminalAudit({ nextAt: 100, terminal: true, status: '待客户审核' }), false);
   assert.equal(isConfirmedTerminalAudit({ nextAt: 100, terminal: true, status: '审核通过' }), false);
   assert.equal(isConfirmedTerminalAudit({ nextAt: 100, terminal: true, status: '结果公示中' }), false);
-  assert.equal(isConfirmedTerminalAudit({ nextAt: 100, terminal: true, rejected: true }), true);
+  assert.equal(isConfirmedTerminalAudit({ nextAt: 100, terminal: true, rejected: true, rejectedAt: 1000 }, 2000), false);
+  assert.equal(
+    isConfirmedTerminalAudit({ nextAt: 100, terminal: true, rejected: true, rejectedAt: 1000 }, 1000 + 8 * 24 * 60 * 60 * 1000),
+    true,
+  );
 
   const sharedTask = '7718800000000000001';
   const rows = [
@@ -2574,15 +2602,64 @@ test('批量审核巡检修复历史过渡态误停、支持无本地回执表�
   assert.equal(summary.settled, 1);
   assert.deepEqual(writes.sort(), ['10:被拒绝（复审未通过）', '11:被拒绝（客户已拒绝）'].sort());
 
-  // 两单被拒和一单已结算均已成为终态。
-  const second = await auditPublicationReviewBatch({
+  // 冷却期内（60 分钟内）被拒单与已结算单均不拉起巡检空间
+  const duringCooldown = await auditPublicationReviewBatch({
     path: reviewPath,
     rows: () => rows,
     records: () => records,
-    now: () => 100_000_000,
-    openOrder: async () => assert.fail('已真正终态的记录不应再拉起巡检空间'),
+    now: () => 1000 + 30 * 60 * 1000,
+    openOrder: async () => assert.fail('冷却期内的被拒单与已结算单不应拉起巡检空间'),
   });
-  assert.equal(second.checked, 0);
+  assert.equal(duringCooldown.checked, 0);
+
+  // 60 分钟冷却期后：网页手动重传通过的被拒单（row 10 -> 结果公示中）自动抓取并恢复回写，未重传被拒单（row 11）不重复写飞书，已结算单（row 12）不再复查
+  const visitedTasksOnRecheck = [];
+  const recoveredWrites = [];
+  const afterManualReupload = await auditPublicationReviewBatch({
+    path: reviewPath,
+    rows: () => rows,
+    records: () => records,
+    now: () => 1000 + 61 * 60 * 1000,
+    openOrder: async () => ({
+      newPage: async () => ({ label: 'p2' }),
+      finish: async () => {},
+    }),
+    inspectTask: async (_page, { taskId: tid, entries }) => {
+      visitedTasksOnRecheck.push(`${tid}:${entries.length}`);
+      const map = new Map();
+      for (const e of entries) {
+        if (e.row.row === 10) map.set(e.key, { status: '结果公示中', time: '2026-12-09 12:00', reason: null });
+        else if (e.row.row === 11) map.set(e.key, { status: '客户已拒绝', time: '2026-12-09 09:05', reason: null });
+      }
+      return map;
+    },
+    write: () => assert.fail('未变化的被拒单不应重复回写拒绝状态'),
+    writeReviewed: (identity, { status: nextStatus }, expected) => {
+      assert.equal(expected, '被拒绝（复审未通过）');
+      const target = rows.find(r => r.videoId === identity.videoId);
+      target.status = nextStatus;
+      recoveredWrites.push(`${target.row}:${nextStatus}`);
+      return target;
+    },
+  });
+  assert.deepEqual(visitedTasksOnRecheck, [`${sharedTask}:2`]);
+  assert.equal(afterManualReupload.checked, 2);
+  assert.deepEqual(recoveredWrites, ['10:结果公示中']);
+
+  // row 10 进入已结束终态，且超过 7 天复查窗口后，长期未重传的 row 11 也彻底封存不再拉起空间
+  rows[0].status = '已结束';
+  const savedAfterRecovery = JSON.parse(readFileSync(reviewPath, 'utf8'));
+  savedAfterRecovery['957fc5:7729900000000000001'] = { status: '已结束', terminal: true, nextAt: 0 };
+  writeFileSync(reviewPath, JSON.stringify(savedAfterRecovery));
+
+  const afterWindowExpired = await auditPublicationReviewBatch({
+    path: reviewPath,
+    rows: () => rows,
+    records: () => records,
+    now: () => 1000 + 8 * 24 * 60 * 60 * 1000,
+    openOrder: async () => assert.fail('超过 7 天复查窗口的被拒单与已结束终态单不应再拉起巡检空间'),
+  });
+  assert.equal(afterWindowExpired.checked, 0);
 });
 
 test('逐阶段回写平台实际状态，历史已结束缓存漏写时重新核对', async t => {
@@ -2621,4 +2698,634 @@ test('逐阶段回写平台实际状态，历史已结束缓存漏写时重新�
   }
   assert.equal(writes, 4);
   assert.equal((await auditPublicationReviewBatch(config)).checked, 0);
+});
+
+test('客户详情超时自动刷新恢复，抖音编辑页等待异步星图任务卡片并在话题弹窗偶发漏出时重填自愈', async () => {
+  const { readCustomerTask } = await import('./browser.mjs');
+  const { verifyEditorContext } = await import('./.agents/skills/xingtu-prepare-video/scripts/editor.mjs');
+
+  let reloaded = 0;
+  let customerWaitCalls = 0;
+  const customerPage = {
+    url: async () => `https://www.xingtu.cn/ad/creator/recruitment/detail/${taskId}`,
+    reload: async () => { reloaded++; },
+    waitForFunction: async () => {
+      if (++customerWaitCalls === 1) throw new Error('page.waitForFunction timed out after 15000ms');
+    },
+    snapshot: async () => `  heading\n  text "${title}"\n  container\n  container\n  text "任务ID"\n  container\n  text "${taskId}"`,
+  };
+  const customer = await readCustomerTask(customerPage, title, taskId);
+  assert.equal(reloaded, 1);
+  assert.equal(customer.taskId, taskId);
+
+  let editorSnapshots = 0;
+  const delayedEditorPage = {
+    url: async () => `https://creator.douyin.com/creator-micro/content/post/video?order_id=${orderId}`,
+    snapshot: async () => (++editorSnapshots < 3 ? '加载中' : `星图任务\n${creator}\ntext "任务：${title}"`),
+  };
+  await verifyEditorContext(delayedEditorPage, { taskTitle: title, orderId, creator }, { timeout: 1000, interval: 10 });
+  assert.equal(editorSnapshots, 3);
+
+  const sheetCopy = '测试软膜文案 #造物者软膜 #面膜';
+  let description = '';
+  let titleValue = '';
+  let suggestMissOnce = true;
+  const topicNodes = [];
+  const topicPage = {
+    url: async () => `https://creator.douyin.com/creator-micro/content/post/video?order_id=${orderId}`,
+    snapshot: async () => `星图任务\n${creator}\ntext "任务：${title}"`,
+    focus: async () => {},
+    fill: async (sel, val) => {
+      if (sel.startsWith('input')) titleValue = val;
+      else {
+        description = val;
+        if (!val) topicNodes.length = 0;
+      }
+    },
+    press: async () => {},
+    keyboard: {
+      type: async text => { description += text; },
+      insertText: async text => { description += text; },
+    },
+    evaluate: async (cb, args) => {
+      if (args.topic) {
+        if (args.select) {
+          topicNodes.push({ innerText: args.topic });
+          description += ' ';
+        }
+        return true;
+      }
+      const savedDocument = globalThis.document;
+      const nodes = {
+        video: { duration: 15, videoWidth: 1080, videoHeight: 1920 },
+        [args.titleSelector]: { value: titleValue },
+        [args.descriptionSelector]: { innerText: description, querySelectorAll: () => topicNodes },
+      };
+      globalThis.document = { querySelector: selector => nodes[selector] };
+      try { return cb(args); } finally { globalThis.document = savedDocument; }
+    },
+    waitForFunction: async (cb, args) => {
+      if (args?.topic && suggestMissOnce) {
+        suggestMissOnce = false;
+        throw new Error('page.waitForFunction timed out after 8000ms');
+      }
+      assert.ok(await topicPage.evaluate(cb, args));
+    },
+  };
+  const prepared = await prepareVerifiedEditor(topicPage, { taskTitle: title, orderId, creator, category: '软膜', sheetCopy });
+  assert.deepEqual(prepared.topics, ['#造物者软膜', '#面膜']);
+});
+
+test('广告招募绑定洋刘客户空间，遇到达人身份错位自动回首页切客户登录，遇验证码立即停止不触碰', async () => {
+  const { ensureCustomerSession, openOrderSpace } = await import('./browser.mjs');
+  const entries = [
+    { name: '星图广告主', profileId: 'Profile 2' },
+    { name: '星图软膜达人', profileId: 'Profile 4' },
+  ];
+  const api = {
+    list: async () => entries,
+    open: async (...args) => args,
+    resume: async id => id,
+  };
+  assert.deepEqual(
+    await openOrderSpace('星图客户-软膜-2VfYKk-1000338507', '星图角色接入', { create: true }, api),
+    ['星图客户-软膜-2VfYKk-1000338507', { profileId: 'Profile 2' }],
+  );
+  assert.deepEqual(
+    await openOrderSpace('星图达人-软膜-2VfYKk-1000338507', '星图软膜达人', { create: true }, api),
+    ['星图达人-软膜-2VfYKk-1000338507', { profileId: 'Profile 4' }],
+  );
+
+  // 1) 无验证码时：检测到「权限不足，请切换身份」自动回首页点「客户」并用已保存邮箱登录切回目标页
+  let currentUrl = 'https://www.xingtu.cn/ad/creator/user/task/management';
+  let loggedInAsCustomer = false;
+  let captchaPresent = false;
+  const clicks = [];
+  const makeMockPage = () => ({
+    url: async () => currentUrl,
+    goto: async url => { currentUrl = url; },
+    waitForSelector: async () => {},
+    click: async sel => {
+      clicks.push(sel);
+      if (sel === 'loc=role:link[name="客户"]') currentUrl = 'https://sso.oceanengine.com/xingtu/login?role=1';
+      if (sel === 'button.account-center-action-button' && !captchaPresent) {
+        loggedInAsCustomer = true;
+        currentUrl = 'https://www.xingtu.cn/ad/creator/index';
+      }
+    },
+    evaluate: async cb => {
+      const savedLoc = globalThis.location;
+      const savedDoc = globalThis.document;
+      const parsed = new URL(currentUrl);
+      globalThis.location = { href: currentUrl, hostname: parsed.hostname, origin: parsed.origin, pathname: parsed.pathname };
+      globalThis.document = {
+        body: { innerText: loggedInAsCustomer ? '沃虎星图-厦门植之物商贸有限公司\n任务ID：123' : '权限不足，请切换身份等 10 个错误' },
+        querySelectorAll: sel => sel === 'iframe' && captchaPresent
+          ? [{ src: 'https://rmc.bytedance.com/verifycenter/captcha/v2', getBoundingClientRect: () => ({ width: 380 }) }]
+          : [],
+        querySelector: sel => {
+          if (sel === 'input[name="email"]') return { value: '569843549@qq.com' };
+          if (sel === 'input[name="password"]') return { value: 'savedpassword' };
+          if (sel === '.account-center-agreement-check.checked') return null;
+          return null;
+        },
+      };
+      try { return cb(); } finally {
+        globalThis.location = savedLoc;
+        globalThis.document = savedDoc;
+      }
+    },
+  });
+
+  const recovered = await ensureCustomerSession(
+    makeMockPage(),
+    'https://www.xingtu.cn/ad/creator/user/task/management',
+    { wait: async () => {} },
+  );
+  assert.equal(recovered, true);
+  assert.equal(currentUrl, 'https://www.xingtu.cn/ad/creator/user/task/management');
+  assert.ok(clicks.includes('loc=role:link[name="客户"]'));
+  assert.ok(clicks.includes('button.account-center-action-button'));
+
+  // 2) 出现验证码 iframe 时：立即抛错停止，绝不操作验证码
+  currentUrl = 'https://www.xingtu.cn/ad/creator/user/task/management';
+  loggedInAsCustomer = false;
+  captchaPresent = true;
+  await assert.rejects(
+    ensureCustomerSession(makeMockPage(), 'https://www.xingtu.cn/ad/creator/user/task/management', { wait: async () => {} }),
+    err => err.code === 'XINGTU_CUSTOMER_LOGIN_REQUIRED',
+  );
+});
+
+test('前置失败立即中止未完原片下载不干等，已下载完原片自动持久化至回执供续跑零下载复用', async context => {
+  // 1) 下载进行中前置报错：立即触发 AbortSignal，不干等长下载也不误调 removeSource
+  const dir1 = mkdtempSync(join(tmpdir(), 'xingtu-abort-dl-'));
+  context.after(() => rmSync(dir1, { recursive: true, force: true }));
+  const row1 = { row: 2, sequence: 1, videoId, name: '中止下载测试', category: '抛光', sheetId: '957fc5',
+    publicationMode: '已有星图', taskId, status: '', aiGenerated: '否' };
+  const wf1 = createWorkflow({
+    directory: dir1,
+    readRows: () => [{ ...row1 }],
+    syncIds: (_id, ids) => Object.assign(row1, ids),
+    resolveSource: () => ({ path: '/never.mp4', bytes: 1024 }),
+  });
+  let aborted = false;
+  let removed = 0;
+  const dlStarted = Promise.withResolvers();
+  const ensure1 = (_receipt, _rec, { signal } = {}) => new Promise((_resolve, reject) => {
+    dlStarted.resolve();
+    signal?.addEventListener('abort', () => {
+      aborted = true;
+      reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+    }, { once: true });
+  });
+  const openOrder = async name => ({ name, tabs: async () => [], finish: async () => {}, handOff: async () => {} });
+  await assert.rejects(runFromSheet({
+    row: 2, through: '已投稿', allow: ['assigned', 'enrolled', 'ordered', 'video-ready', 'posted'],
+  }, {
+    workflow: wf1,
+    openOrder,
+    ensureSourceFile: ensure1,
+    removeSource: () => { removed++; },
+    actions: {
+      inspect: async () => null,
+      'source-verified': async () => ({ receipt: {
+        videoId, redMagicName: '中止下载测试', uniqueId: true,
+        apiMedia: { url: 'https://cdn.example.test/raw.mp4', extension: '.mp4', bytes: 1024 },
+        evidence: '预检通过',
+      } }),
+      assigned: async ({ beforeCommit }) => { beforeCommit(); return { receipt: { taskId, title, creator, status: '已邀约' } }; },
+      enrolled: async ({ beforeCommit }) => { beforeCommit(); return { receipt: { taskId, creator, price: 300, status: '已报名' } }; },
+      ordered: async () => {
+        await dlStarted.promise;
+        throw new Error('page.waitForFunction timed out after 15000ms');
+      },
+    },
+  }), /timed out/);
+  assert.equal(aborted, true);
+  assert.equal(removed, 0);
+
+  // 2) 下载已在后台完成但 ordered 未提交即超时：原片自动写入 refresh-source，下一轮续跑零下载直接进入投稿准备
+  const dir2 = mkdtempSync(join(tmpdir(), 'xingtu-persist-dl-'));
+  context.after(() => rmSync(dir2, { recursive: true, force: true }));
+  const row2 = { row: 2, sequence: 1, videoId, name: '复用下载测试', category: '抛光', sheetId: '957fc5',
+    publicationMode: '已有星图', taskId, status: '', aiGenerated: '否' };
+  const wf2 = createWorkflow({
+    directory: dir2,
+    readRows: () => [{ ...row2 }],
+    readTitles: () => [{ title: '复用原片文案', row: 2 }],
+    syncIds: (_id, ids) => Object.assign(row2, Object.fromEntries(Object.entries(ids).filter(([, v]) => v))),
+    markReady: () => Object.assign(row2, { status: '待发布' }),
+    resolveSource: () => ({ path: '/cached-local.mp4', bytes: 18 }),
+  });
+  let downloadCalls = 0;
+  let removedCached = 0;
+  const ensure2 = async () => {
+    downloadCalls++;
+    return { videoId, copiedPath: 'S:\\cached.mp4' };
+  };
+  let shouldFailOrder = true;
+  const actions2 = {
+    inspect: async () => null,
+    'source-verified': async () => ({ receipt: {
+      videoId, redMagicName: '复用下载测试', uniqueId: true,
+      apiMedia: { url: 'https://cdn.example.test/raw.mp4', extension: '.mp4', bytes: 18 },
+      evidence: '预检通过',
+    } }),
+    assigned: async ({ beforeCommit }) => { beforeCommit(); return { receipt: { taskId, title, creator, status: '已邀约' } }; },
+    enrolled: async ({ beforeCommit }) => { beforeCommit(); return { receipt: { taskId, creator, price: 300, status: '已报名' } }; },
+    ordered: async ({ beforeCommit }) => {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      if (shouldFailOrder) throw new Error('page.waitForFunction timed out after 15000ms');
+      beforeCommit({ deliveryDate: '2026-12-22' });
+      return { receipt: { taskId, creator, price: 300, deliveryDate: '2026-12-22', status: '已下单' } };
+    },
+    'video-ready': async ({ record, sheetCopy }) => {
+      assert.equal(record.receipts['source-verified'].path, '/cached-local.mp4');
+      return { receipt: { taskId, videoId, orderId, editor: editorReceipt(sheetCopy, orderId, title), page: 'p2', uploadMode: 'uploaded', publishEnabled: true } };
+    },
+  };
+  await assert.rejects(runFromSheet({
+    row: 2, through: '待发布', allow: ['assigned', 'enrolled', 'ordered', 'video-ready'],
+  }, {
+    workflow: wf2, openOrder, ensureSourceFile: ensure2,
+    removeSource: () => { removedCached++; },
+    actions: actions2,
+  }), /timed out/);
+  assert.equal(downloadCalls, 1);
+  assert.equal(removedCached, 0);
+
+  shouldFailOrder = false;
+  const resumed = await runFromSheet({
+    row: 2, through: '待发布', allow: ['assigned', 'enrolled', 'ordered', 'video-ready'],
+  }, {
+    workflow: wf2, openOrder, ensureSourceFile: ensure2,
+    removeSource: () => { removedCached++; },
+    actions: actions2,
+  });
+  assert.equal(resumed.status, '待发布');
+  assert.equal(downloadCalls, 1);
+});
+
+test('用户接管空间报错时收尾零浏览器指令触碰，避免触发 Ego 硬停拖垮整批', async context => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-user-control-isolation-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const row = { row: 2, sequence: 1, videoId, name: '接管隔离测试', category: '抛光', sheetId: '957fc5',
+    publicationMode: '创建星图', status: '', aiGenerated: '否' };
+  const workflow = createWorkflow({
+    directory: dir,
+    readRows: () => [{ ...row }],
+    resolveSource: () => ({ path: '/ok.mp4', bytes: 64 }),
+  });
+  let postErrorCalls = 0;
+  let crashed = false;
+  const openOrder = async name => ({
+    name,
+    tabs: async () => { if (crashed) postErrorCalls++; return []; },
+    finish: async () => { if (crashed) postErrorCalls++; },
+    handOff: async () => { if (crashed) postErrorCalls++; },
+  });
+  await assert.rejects(runFromSheet({
+    row: 2, through: '已投稿', allow: ['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready', 'posted'],
+  }, {
+    workflow,
+    openOrder,
+    actions: {
+      inspect: async () => null,
+      'source-verified': async () => ({ receipt: { videoId, copiedPath: 'S:\\ok.mp4' } }),
+      'form-ready': async ({ space }) => {
+        await space('星图角色接入');
+        crashed = true;
+        throw new Error('Control of this task space is with the user, either through task.handOff() or a takeover in the browser');
+      },
+    },
+  }), /Control of this task space is with the user/);
+  assert.equal(postErrorCalls, 0);
+});
+
+test('prepareCustomerTask 在独立订单空间同标签查重后直接复用列表页搜模板，跳过二次整页 goto 重载', async () => {
+  const { prepareCustomerTask } = await import('./customer-actions.mjs');
+  const gotos = [];
+  let currentUrl = 'about:blank';
+  let searchValue = '';
+  const mockPage = {
+    label: 'p1',
+    targetId: 'p1',
+    url: async () => currentUrl,
+    goto: async url => {
+      gotos.push(url);
+      currentUrl = url;
+    },
+    waitForSelector: async () => {},
+    waitForFunction: async () => true,
+    waitForURL: async () => {
+      currentUrl = 'https://www.xingtu.cn/ad/creator/publish-reconstruct/recruit-form?order_key=reuse123';
+    },
+    fill: async (_sel, val) => { searchValue = val; },
+    press: async () => {},
+    click: async () => {},
+    mouse: { click: async () => {} },
+    snapshot: async () => [
+      'text "任务名称（自己看）"',
+      'textbox [ref=11]',
+      'text "达人侧任务名称（达人看）"',
+      'textbox [ref=12]',
+      'text "期望作品保留时长"',
+      'checkbox [ref=21]',
+      'checkbox [ref=22]',
+      'container [ref=23]',
+      'text "自定义"',
+      'text "示例视频"',
+    ].join('\n'),
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (src.includes('readSearchResults') || arg === '抛光-同页复用查重测试') {
+        return { ids: [] };
+      }
+      if (src.includes('权限不足，请切换身份')) return false;
+      if (src.includes('再来一单')) return true;
+      if (src.includes('已添加') || src.includes('巨量千川账户ID')) {
+        return {
+          count: 8,
+          ids: [
+            '1771908417273869', '1840316908971072', '1825001157254211', '1771908347695112',
+            '1771908448774280', '1782147151966218', '1840316938748992', '1819411137948739',
+          ],
+          multilineValue: '',
+        };
+      }
+      if (src.includes('taskNameCount')) {
+        return {
+          taskNameCount: 2,
+          budget: '10000',
+          quotedPrices: [true, true],
+          ip: '不关联IP',
+          notes: ['1', '1', '11'],
+          taskRequirements: 2,
+          productIntroduction: true,
+          switches: ['true', 'true'],
+        };
+      }
+      if (src.includes('combined')) return [];
+      if (src.includes('textarea')) return [];
+      if (src.includes('请选择IP活动')) return true;
+      if (src.includes('xt-switch--checked')) return false;
+      if (src.includes('开始日期')) {
+        const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format();
+        const end = new Date(new Date(`${today}T00:00:00Z`).getTime() + 6 * 86400000).toISOString().slice(0, 10);
+        return [today, end];
+      }
+      if (src.includes('is-checked')) return arg === '用于原视频投放' ? false : true;
+      if (src.includes('180天')) return true;
+      if (src.includes('draftFingerprint') || src.includes('visibleText')) return { controls: [], visibleText: '10,500.00' };
+      if (arg === 'input[placeholder="请输入本次预算金额，仅支持输入整数"]') return '10000';
+      return true;
+    },
+    close: async () => {},
+  };
+  const task = {
+    peekTabs: async () => [],
+    tabs: async () => [],
+    reserveFormPages: async (_findPrior, { reuseLookup }) => {
+      assert.equal(reuseLookup, true);
+      return { lookup: mockPage, form: mockPage };
+    },
+    page: () => mockPage,
+  };
+  const receipt = await prepareCustomerTask(task, {
+    row: 12,
+    taskTitle: '抛光-同页复用查重测试',
+    identity: { category: '抛光', taskId: null },
+  }, { discardFailedForm: true, reuseLookup: true });
+  assert.equal(receipt.status, 'prepared');
+  // 整个查重 + 搜模板建单过程只对 /ad/creator/user/task/management 执行 1 次 goto
+  assert.deepEqual(gotos, ['https://www.xingtu.cn/ad/creator/user/task/management']);
+  assert.ok(searchValue.length > 0);
+});
+
+test('待发布回执原无序号时，填表人后补序号仍可唯一关联原单完成回执', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-null-seq-'));
+  try {
+    const baseIdentity = {
+      sheetId: '957fc5', row: 154, sequence: null, category: '抛光',
+      videoId: '1000337958', name: '12.9-测试后补序号', specifiedTitle: '指定文案',
+      aiGenerated: '否', publicationMode: '已有星图', taskId, orderId, status: '待发布',
+    };
+    const completedRecord = {
+      identity: { ...baseIdentity },
+      taskTitle: title,
+      videoTitle: { title: '指定文案', source: 'specified', row: 154 },
+      receipts: {
+        'video-ready': {
+          taskId, orderId, videoId: '1000337958', page: 'p1',
+          uploadMode: 'uploaded', publishEnabled: true,
+          editor: editorReceipt('指定文案', orderId, title),
+        },
+      },
+      row: 154,
+      tableStatus: '待发布',
+    };
+    const shadowInProgress = {
+      identity: { ...baseIdentity, sequence: 153 },
+      receipts: {},
+    };
+    writeFileSync(join(dir, 'receipt.json'), JSON.stringify({
+      inProgress: [shadowInProgress],
+      completed: [completedRecord],
+    }));
+    const liveRow = { ...baseIdentity, sequence: 153 };
+    const wf = createWorkflow({
+      directory: dir,
+      sheetId: '957fc5',
+      readRows: () => [liveRow],
+    });
+    assert.equal(findSameRegistration([liveRow], baseIdentity).sequence, 153);
+    const started = wf.execute('start', { row: 154, identity: liveRow });
+    assert.equal(started.status, 'already-marked');
+    assert.equal(started.completed?.identity?.sequence, 153);
+    const pub = wf.execute('publish-prepare', { row: 154, identity: liveRow });
+    assert.equal(pub.orderId, orderId);
+    assert.equal(pub.next, 'publish-begin');
+    const saved = JSON.parse(readFileSync(join(dir, 'receipt.json'), 'utf8'));
+    assert.equal(saved.inProgress.length, 0);
+    assert.equal(saved.completed[0].identity.sequence, 153);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('customerDeliveryRowState 按整行达人名精确匹配，避免软膜前缀误中抛光达人号', async () => {
+  const { customerDeliveryRowState } = await import('./customer-actions.mjs');
+  let polishClicked = 0;
+  let maskClicked = 0;
+  const rect = () => [{ width: 40, height: 20 }];
+  const fakeDoc = {
+    querySelectorAll(sel) {
+      if (sel !== '.el-table') return [];
+      return [{
+        getClientRects: rect,
+        querySelectorAll(inner) {
+          if (inner === '.el-table__fixed tbody tr') {
+            return [
+              { innerText: '造物者官方旗舰店小气泡抛光面膜' },
+              { innerText: '造物者官方旗舰店' },
+            ];
+          }
+          if (inner === '.el-table__body-wrapper tbody tr') {
+            return [
+              { innerText: '待您确认视频 查看详情 ￥300' },
+              { innerText: '已完成发布 查看详情 ￥300' },
+            ];
+          }
+          if (inner === '.el-table__fixed-right tbody tr') {
+            return [
+              {
+                innerText: '要求修改 确认视频',
+                querySelectorAll: () => [{
+                  innerText: '确认视频',
+                  getClientRects: rect,
+                  click: () => { polishClicked++; },
+                }],
+              },
+              {
+                innerText: '视频投广 投诉达人',
+                querySelectorAll: () => [{
+                  innerText: '确认视频',
+                  getClientRects: rect,
+                  click: () => { maskClicked++; },
+                }],
+              },
+            ];
+          }
+          return [];
+        },
+      }];
+    },
+  };
+  const runDom = arg => runInNewContext(`(${customerDeliveryRowState.toString()})(arg)`, { document: fakeDoc, arg });
+  const maskRes = runDom({ creator: '造物者官方旗舰店', clickConfirm: true });
+  assert.equal(maskRes.state, 'already-confirmed');
+  assert.equal(polishClicked, 0);
+  assert.equal(maskClicked, 0);
+
+  const polishRes = runDom({ creator: '造物者官方旗舰店小气泡抛光面膜', clickConfirm: true });
+  assert.equal(polishRes.state, 'pending-confirm');
+  assert.equal(polishRes.clicked, true);
+  assert.equal(polishClicked, 1);
+});
+
+test('auditPublicationReviewBatch 对客户确认中订单自动在客户空间确认视频并回读回写结果公示中', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-auto-confirm-'));
+  try {
+    const auditFile = join(dir, 'publication-review.json');
+    const sharedTask = '7717204189681254451';
+    const polishOrder = '7717243760781901851';
+    const maskOrder = '7717206072213228838';
+    const maskCreator = '造物者官方旗舰店';
+    const rows = [
+      {
+        sheetId: '957fc5', row: 134, sequence: 133, category: '抛光',
+        publicationMode: '已有星图', videoId: '1000337814', name: '抛光片',
+        taskId: sharedTask, orderId: polishOrder, status: '客户确认中', result: '完成｜已投稿',
+      },
+      {
+        sheetId: '2VfYKk', row: 133, sequence: 132, category: '软膜',
+        publicationMode: '创建星图', videoId: '1000338616', name: '软膜片',
+        taskId: sharedTask, orderId: maskOrder, status: '已投稿', result: '完成｜已投稿',
+      },
+    ];
+    // 即使先前巡检刚写过 30 分钟冷却，尚未自动确认的「客户确认中」行也应立即进入本轮确认
+    writeFileSync(auditFile, JSON.stringify({
+      [`957fc5:${polishOrder}`]: { status: '客户确认中', nextAt: 9_999_999, terminal: false },
+    }));
+    const confirmedOnCustomer = new Set();
+    const openedSpaces = [];
+    const result = await auditPublicationReviewBatch({
+      path: auditFile,
+      rows: () => rows.map(r => ({ ...r })),
+      records: () => [],
+      now: () => 1_000_000,
+      confirmSettleMs: 0,
+      openOrder: async (name, parent) => {
+        openedSpaces.push([name, parent]);
+        return { newPage: async () => ({}), finish: async () => {} };
+      },
+      inspectTask: async (_page, { creator: currentCreator, entries }) => {
+        const map = new Map();
+        for (const entry of entries) {
+          const isConfirmed = confirmedOnCustomer.has(currentCreator);
+          map.set(entry.key, { status: isConfirmed ? '结果公示中' : '客户确认中', time: '2026-12-09 18:14:49' });
+        }
+        return map;
+      },
+      confirmCustomer: async (_page, { taskId: tid, creators }) => {
+        assert.equal(tid, sharedTask);
+        assert.deepEqual(new Set(creators), new Set([creator, maskCreator]));
+        const out = new Map();
+        for (const c of creators) {
+          confirmedOnCustomer.add(c);
+          out.set(c, { status: 'confirmed' });
+        }
+        return out;
+      },
+      write: () => assert.fail('不应触发拒绝回写'),
+      writeReviewed: async (identity, proof) => {
+        const target = rows.find(r => r.sheetId === identity.sheetId && r.orderId === proof.orderId);
+        target.status = proof.status;
+        return { ...target };
+      },
+    });
+    assert.equal(result.checked, 2);
+    assert.equal(result.confirmed, 2);
+    assert.equal(rows[0].status, '结果公示中');
+    assert.equal(rows[1].status, '结果公示中');
+    assert.ok(openedSpaces.some(([name, parent]) => name === '星图批量确认-客户' && parent === customerSpace));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readCommercialPreAudit 与 auditPublicationReviewBatch 拦截千川预审未通过订单并回写被拒绝原因', async () => {
+  const { readCommercialPreAudit } = await import('./customer-actions.mjs');
+  const rejectedParsed = readCommercialPreAudit(
+    '商业审核\n巨量千川预审\n审核未通过，您无法用于投放\n您好，化妆品或美容工具不得夸大宣传产品或产品成分的功效。(广告字幕存在毛孔粗大绝对效果承诺)\n巨量千川品牌广告审核\n广告审核未通过'
+  );
+  assert.equal(rejectedParsed.state, 'rejected');
+  assert.match(rejectedParsed.reason, /^千川预审未通过：化妆品或美容工具不得夸大宣传/);
+
+  const passedParsed = readCommercialPreAudit(
+    '商业审核\n巨量千川预审\n预审通过，您可推送至巨量千川广告平台进行投放\n视频确认结果\n允许发布'
+  );
+  assert.equal(passedParsed.state, 'passed');
+
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-commercial-gate-'));
+  try {
+    const auditFile = join(dir, 'publication-review.json');
+    const rows = [{
+      sheetId: '957fc5', row: 55, sequence: 54, category: '抛光',
+      publicationMode: '已有星图', videoId: '1000326349', name: '毛孔测试片',
+      taskId: '7716554093724155913', orderId: '7716633735680016435',
+      status: '客户确认中', result: '完成｜已投稿',
+    }];
+    const result = await auditPublicationReviewBatch({
+      path: auditFile,
+      rows: () => rows.map(r => ({ ...r })),
+      records: () => [],
+      now: () => 2_000_000,
+      confirmSettleMs: 0,
+      openOrder: async () => ({ newPage: async () => ({}), finish: async () => {} }),
+      inspectTask: async (_page, { entries }) => new Map(entries.map(e => [e.key, { status: '客户确认中', time: '2026-12-09 16:46:01' }])),
+      confirmCustomer: async () => new Map([[creator, { status: 'commercial-rejected', reason: rejectedParsed.reason }]]),
+      write: async (_identity, proof) => {
+        rows[0].status = `被拒绝（${proof.reason}）`;
+        return { ...rows[0] };
+      },
+      writeReviewed: () => assert.fail('千川预审未通过不应写成结果公示中'),
+    });
+    assert.equal(result.confirmed, 0);
+    assert.equal(result.rejected, 1);
+    assert.match(rows[0].status, /^被拒绝（千川预审未通过：/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

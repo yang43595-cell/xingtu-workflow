@@ -60,16 +60,28 @@ export async function readEditor(page) {
   return page.evaluate(editorState, selectors);
 }
 
-export function matchesEditorTask(snapshot, taskTitle, creator) {
+export function matchesEditorTask(snapshot, taskTitle, creator, domCreatorMatched = false) {
   const title = normalize(taskTitle);
   const taskMatches = snapshot.split('\n').some(line => {
     const name = line.match(/(?:^|")\s*任务\s*[:：]\s*([^"]+)(?:"|$)/)?.[1];
     return name && normalize(name) === title;
   });
-  return snapshot.includes('星图任务') && snapshot.includes(creator) && taskMatches;
+  return snapshot.includes('星图任务') && (snapshot.includes(creator) || domCreatorMatched) && taskMatches;
 }
 
-export async function verifyEditorContext(page, { taskTitle, orderId, creator = defaultCreator }) {
+export async function pageHasCreatorIdentity(page, creator) {
+  if (!page || typeof page.evaluate !== 'function' || !creator) return false;
+  return page.evaluate(expected => {
+    const paidInput = document.querySelector('input[placeholder="请输入付费场景下的视频标题"]');
+    return paidInput?.value === `@${expected}的付费视频`;
+  }, creator).catch(() => false);
+}
+
+export async function verifyEditorContext(page, { taskTitle, orderId, creator = defaultCreator }, {
+  timeout = 15000,
+  interval = 500,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
   if (!taskTitle?.trim() || typeof orderId !== 'string' || !/^\d+$/.test(orderId)) {
     throw new Error('请提供本次星图任务名和投稿入口订单 ID');
   }
@@ -80,10 +92,16 @@ export async function verifyEditorContext(page, { taskTitle, orderId, creator = 
     throw new Error('编辑页与本次星图投稿入口不一致');
   }
 
-  const snapshot = await page.snapshot({ scope: 'full_page' });
-  if (!matchesEditorTask(snapshot, taskTitle, creator)) {
-    throw new Error('编辑器中未核实对应的星图任务和达人账号');
+  const deadline = Date.now() + timeout;
+  while (true) {
+    const snapshot = await page.snapshot({ scope: 'full_page' });
+    const domCreatorMatched = snapshot.includes(creator) ? true : await pageHasCreatorIdentity(page, creator);
+    if (matchesEditorTask(snapshot, taskTitle, creator, domCreatorMatched)) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(interval, remaining));
   }
+  throw new Error('编辑器中未核实对应的星图任务和达人账号');
 }
 
 function topicOption({ topic, descriptionSelector, select = false }) {
@@ -92,7 +110,6 @@ function topicOption({ topic, descriptionSelector, select = false }) {
   const suggestions = [...document.querySelectorAll('.mention-suggest-mount-dom [class*="tag-hash-view-name"]')]
     .filter(node => visible(node) && node.innerText?.trim() === topic.slice(1));
   if (suggestions.length) {
-    if (suggestions.length !== 1) return false;
     if (select) suggestions[0].click();
     return true;
   }
@@ -103,17 +120,20 @@ function topicOption({ topic, descriptionSelector, select = false }) {
   const options = [...document.querySelectorAll('button, li, a, span, div, [role="option"]')].filter(node =>
     !field?.contains(node) && !node.closest('label') && exact(node) && ![...node.children].some(exact) &&
     visible(node));
-  if (options.length !== 1) return false;
+  if (!options.length) return false;
   if (select) options[0].click();
   return true;
 }
 
 async function addTopic(page, topic) {
+  if (typeof page.focus === 'function') {
+    await page.focus(descriptionSelector).catch(() => {});
+  }
   await page.press(descriptionSelector, 'Meta+ArrowDown');
   await page.keyboard.type('#');
   await page.keyboard.insertText(topic.slice(1));
   const input = { topic, descriptionSelector };
-  await page.waitForFunction(topicOption, input, { timeout: 5000 }).catch(error => {
+  await page.waitForFunction(topicOption, input, { timeout: 8000 }).catch(error => {
     throw new Error(`未找到唯一话题候选 ${topic}，请在编辑器确认后续跑`, { cause: error });
   });
   const expected = { ...selectors, confirmedTopic: topic };
@@ -136,13 +156,21 @@ async function addTopic(page, topic) {
 
 async function fillCaption(page, caption) {
   const [opening, ...rest] = caption.split(/(#[\p{L}\p{M}\p{N}_]+)/gu);
-  await page.fill(descriptionSelector, opening);
-  for (let index = 0; index < rest.length; index += 2) {
-    await addTopic(page, rest[index]);
-    const text = rest[index + 1];
-    if (text?.trim()) {
-      await page.press(descriptionSelector, 'Meta+ArrowDown');
-      await page.keyboard.insertText(text);
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      if (pass > 0) await page.fill(descriptionSelector, '');
+      await page.fill(descriptionSelector, opening);
+      for (let index = 0; index < rest.length; index += 2) {
+        await addTopic(page, rest[index]);
+        const text = rest[index + 1];
+        if (text?.trim()) {
+          await page.press(descriptionSelector, 'Meta+ArrowDown');
+          await page.keyboard.insertText(text);
+        }
+      }
+      return;
+    } catch (error) {
+      if (pass === 1 || !/未找到唯一话题候选/.test(error.message)) throw error;
     }
   }
 }

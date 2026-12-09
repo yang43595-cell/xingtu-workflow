@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 export const customerSpace = '星图角色接入';
+const customerSpaceAliases = new Set([customerSpace, '洋 刘', '星图广告主']);
 
 const defaultSpaceProfiles = {
   '星图角色接入': '洋 刘',
+  '洋 刘': '洋 刘',
+  '星图广告主': '洋 刘',
   '星图官方号接单': '星图抛光',
   '星图软膜达人': '星图软膜',
   '星图眼膜达人': '星图眼膜',
@@ -95,32 +98,46 @@ export async function openOrderSpace(name, parentSpaceName, { create = true } = 
     list: listTaskSpaces,
     open: taskSpace,
     resume: takeOverTaskSpace,
-    profiles: typeof listProfiles === 'function' ? listProfiles : undefined,
+    profiles: typeof listProfiles === 'function' ? listProfiles : (typeof profiles === 'function' ? profiles : undefined),
   }) {
   const entries = await api.list();
-  const parents = entries.filter(entry => entry.name === parentSpaceName);
+  const isCustomerParent = customerSpaceAliases.has(parentSpaceName);
+  const parents = entries.filter(entry => isCustomerParent ? customerSpaceAliases.has(entry.name) : entry.name === parentSpaceName);
   const openProfiles = [...new Set(parents.map(entry => entry.profileId).filter(Boolean))];
   check(openProfiles.length <= 1 && (parents.length === 0 || openProfiles.length === 1),
     `无法唯一确定「${parentSpaceName}」空间的登录配置`);
   let [profileId] = openProfiles;
   if (!profileId && typeof api.profiles === 'function') {
-    const selector = configuredProfileSelector(parentSpaceName);
+    const selector = configuredProfileSelector(isCustomerParent ? customerSpace : parentSpaceName);
     if (selector) {
       const listed = await api.profiles();
-      const profiles = Array.isArray(listed) ? listed : listed?.profiles ?? [];
-      const matched = profiles.filter(item => item?.id === selector || item?.name === selector);
+      const profileList = Array.isArray(listed) ? listed : listed?.profiles ?? [];
+      const matched = profileList.filter(item => item?.id === selector || item?.name === selector);
       if (matched.length === 1 && matched[0].id) profileId = matched[0].id;
     }
   }
   check(profileId, `无法唯一确定「${parentSpaceName}」空间的登录配置`);
-  const matches = entries.filter(entry => entry.name === name);
+  const isEphemeralOrder = /^(?:星图客户|星图达人|星图投稿|星图巡检)-/.test(name);
+  let targetName = name;
+  let matches = entries.filter(entry => entry.name === targetName);
+  if (create && isEphemeralOrder && matches.length === 1 && matches[0].ownership === 'user') {
+    for (let suffix = 2; suffix <= 9; suffix++) {
+      const candidateName = `${name}-${suffix}`;
+      const candidateMatches = entries.filter(entry => entry.name === candidateName);
+      if (!candidateMatches.length || candidateMatches.every(entry => entry.ownership !== 'user')) {
+        targetName = candidateName;
+        matches = candidateMatches;
+        break;
+      }
+    }
+  }
   if (!matches.length) {
-    check(create, `原单临时空间「${name}」已不存在，请核对原单页面`);
-    return api.open(name, { profileId });
+    check(create, `原单临时空间「${targetName}」已不存在，请核对原单页面`);
+    return api.open(targetName, { profileId });
   }
   const [entry] = matches;
-  check(matches.length === 1 && entry.profileId === profileId, `临时空间「${name}」与角色登录配置不符`);
-  check(['agent', 'agentDelegatedToUser'].includes(entry.ownership), `临时空间「${name}」正由用户控制`);
+  check(matches.length === 1 && entry.profileId === profileId, `临时空间「${targetName}」与角色登录配置不符`);
+  check(['agent', 'agentDelegatedToUser'].includes(entry.ownership), `临时空间「${targetName}」正由用户控制`);
   return entry.ownership === 'agentDelegatedToUser' ? api.resume(entry.id) : api.open(entry.id);
 }
 
@@ -162,7 +179,7 @@ export async function withSpace(name, run) {
   }
 }
 
-export const customerConcurrencyLimit = 6;
+export const customerConcurrencyLimit = 3;
 export const uploadConcurrencyLimit = 6;
 export const defaultCreatorPublishIntervalMs = 3000;
 
@@ -518,6 +535,125 @@ export function recoverTabs(task, matches) {
   return task.recoverTabs ? task.recoverTabs(matches) : task.tabs().then(tabs => tabs.filter(matches));
 }
 
+let customerReloginChain = Promise.resolve();
+
+function customerLoginError(message = '星图客户账号（「洋 刘」空间）登录失效或需完成一次滑块验证后继续') {
+  return Object.assign(new Error(message), { code: 'XINGTU_CUSTOMER_LOGIN_REQUIRED' });
+}
+
+async function inspectCustomerAuthState(page) {
+  if (typeof page?.evaluate !== 'function') return { mismatch: false };
+  try {
+    return await page.evaluate(() => {
+      const href = location.href;
+      const host = location.hostname;
+      const path = location.pathname;
+      const text = document.body?.innerText ?? '';
+      if (host === 'sso.oceanengine.com' || (location.origin === 'https://www.xingtu.cn' && path === '/')) {
+        return { mismatch: true, reason: 'redirected-to-login', href };
+      }
+      if (text.includes('权限不足，请切换身份') || text.includes('尚未完成全部资质认证')) {
+        return { mismatch: true, reason: 'role-mismatch', href };
+      }
+      if (path.startsWith('/ad/creator/recruitment/detail/') && /任务ID\s*\n\s*-\s*\n\s*一口价范围/.test(text)) {
+        return { mismatch: true, reason: 'unauthenticated-detail', href };
+      }
+      return { mismatch: false, href };
+    });
+  } catch {
+    return { mismatch: false };
+  }
+}
+
+function pauseMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Recover customer session from the Xingtu homepage when the shared profile switched to a creator role.
+// Never interact with or attempt to solve any CAPTCHA / human-verification iframe.
+export async function ensureCustomerSession(page, targetUrl, { wait = pauseMs } = {}) {
+  if (typeof page?.evaluate !== 'function' || typeof page?.goto !== 'function' || typeof page?.click !== 'function') {
+    return false;
+  }
+  const initial = await inspectCustomerAuthState(page);
+  if (!initial.mismatch) return false;
+
+  const destination = targetUrl ?? await page.url();
+  const runRecovery = async () => {
+    if (destination && /^https:\/\/www\.xingtu\.cn\/ad\//.test(destination)) {
+      await page.goto(destination);
+      await wait(1200);
+      const rechecked = await inspectCustomerAuthState(page);
+      if (!rechecked.mismatch) return true;
+    }
+
+    await page.goto(xingtuOrigin + '/');
+    await wait(1500);
+    if (typeof page.waitForSelector === 'function') {
+      await page.waitForSelector('loc=role:link[name="客户"]', { state: 'visible', timeout: 8000 }).catch(() => {});
+    }
+    await page.click('loc=role:link[name="客户"]', { label: '从首页进入星图客户登录' });
+    await wait(2200);
+
+    const afterEntryUrl = await page.url();
+    if (/^https:\/\/www\.xingtu\.cn\/ad\//.test(afterEntryUrl)) {
+      const checkAd = await inspectCustomerAuthState(page);
+      if (!checkAd.mismatch) {
+        if (destination && destination !== afterEntryUrl) await page.goto(destination);
+        return true;
+      }
+    }
+
+    if (URL.parse(afterEntryUrl)?.hostname === 'sso.oceanengine.com') {
+      await page.click('text="邮箱登录"', { label: '切换星图客户邮箱登录' }).catch(() => {});
+      await wait(900);
+      const loginForm = await page.evaluate(() => {
+        const hasCaptcha = [...document.querySelectorAll('iframe')].some(frame =>
+          /verifycenter\/captcha|verify\.zijieapi\.com/i.test(frame.src || '') && frame.getBoundingClientRect().width > 0);
+        const email = document.querySelector('input[name="email"]')?.value ?? '';
+        const password = document.querySelector('input[name="password"]')?.value ?? '';
+        const agreeChecked = Boolean(document.querySelector('.account-center-agreement-check.checked'));
+        return { hasCaptcha, hasAutofill: email.length > 0 && password.length > 0, agreeChecked };
+      });
+      if (loginForm.hasCaptcha) {
+        throw customerLoginError('星图客户账号（「洋 刘」空间）登录出现滑块验证码，请在浏览器完成一次验证后继续');
+      }
+      if (!loginForm.hasAutofill) {
+        throw customerLoginError('星图客户账号（「洋 刘」空间）未检测到已保存的客户登录凭证，请在浏览器登录后继续');
+      }
+      await page.click('input[name="email"]', { label: '激活已保存的客户邮箱凭证' });
+      if (!loginForm.agreeChecked) {
+        await page.click('.account-center-agreement-check', { label: '勾选客户登录服务协议' });
+      }
+      await page.click('button.account-center-action-button', { label: '提交星图客户登录' });
+
+      for (let step = 0; step < 12; step++) {
+        await wait(400);
+        const nowUrl = await page.url();
+        if (/^https:\/\/www\.xingtu\.cn\/ad\//.test(nowUrl)) {
+          if (destination && destination !== nowUrl) await page.goto(destination);
+          await wait(1200);
+          const verified = await inspectCustomerAuthState(page);
+          if (!verified.mismatch) return true;
+          break;
+        }
+        const gated = await page.evaluate(() =>
+          [...document.querySelectorAll('iframe')].some(frame =>
+            /verifycenter\/captcha|verify\.zijieapi\.com/i.test(frame.src || '') && frame.getBoundingClientRect().width > 0));
+        if (gated) {
+          throw customerLoginError('星图客户账号（「洋 刘」空间）重登触发拼图滑块验证，请在浏览器完成一次验证后继续');
+        }
+      }
+    }
+
+    throw customerLoginError();
+  };
+
+  const task = customerReloginChain.then(runRecovery);
+  customerReloginChain = task.catch(() => {});
+  return task;
+}
+
 export async function openDetail(task, url, fallback) {
   const tabs = await task.tabs();
   const detail = tabs.find(tab => hasPath(tab.url, url.origin, url.pathname));
@@ -528,7 +664,16 @@ export async function openDetail(task, url, fallback) {
 }
 
 export async function readCustomerTask(page, expectedTitle, expectedId) {
-  await page.waitForFunction(() => /任务ID\s*[：:]?\s*\d+/.test(document.body.innerText), undefined, { timeout: visible.timeout });
+  const expectedUrl = expectedId ? `${xingtuOrigin}${customerDetailPath}${expectedId}` : undefined;
+  await ensureCustomerSession(page, expectedUrl);
+  try {
+    await page.waitForFunction(() => /任务ID\s*[：:]?\s*\d+/.test(document.body.innerText), undefined, { timeout: visible.timeout });
+  } catch (error) {
+    if (!/timed out/i.test(error.message) || typeof page.reload !== 'function') throw error;
+    const recovered = await ensureCustomerSession(page, expectedUrl);
+    if (!recovered) await page.reload();
+    await page.waitForFunction(() => /任务ID\s*[：:]?\s*\d+/.test(document.body.innerText), undefined, { timeout: 25000 });
+  }
   const url = new URL(await page.url());
   const taskId = url.pathname.slice(customerDetailPath.length);
   check(url.origin === xingtuOrigin && url.pathname.startsWith(customerDetailPath) && /^\d+$/.test(taskId) &&

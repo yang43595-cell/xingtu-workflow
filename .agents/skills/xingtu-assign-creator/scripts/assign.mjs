@@ -1,4 +1,4 @@
-import { customerOrderSpaceFor, customerSpace, openOrderSpace } from '../../../../browser.mjs';
+import { customerOrderSpaceFor, customerSpace, ensureCustomerSession, openOrderSpace } from '../../../../browser.mjs';
 import { accountFor } from '../../../../category.mjs';
 const origin = 'https://www.xingtu.cn';
 const detailPath = '/ad/creator/recruitment/detail/';
@@ -112,18 +112,24 @@ async function prepare(page, { taskId, expectedTitle, creator, creatorId, submit
 
   const selected = switchedTab ? selectedCreators(await panelSnapshot(page)) : current;
   if (!selected.length) {
-    await page.fill(searchInput, creator);
-    await page.waitForFunction(({ creator, creatorId }) => [...document.querySelectorAll('[role="tooltip"] section.author-item')].some(item =>
-      item.getClientRects().length && item.querySelector('p.name')?.innerText.trim() === creator &&
-      String(item.parentElement?.__vue__?.$props?.value ?? '') === creatorId), { creator, creatorId }, { timeout: wait.timeout });
-    const candidate = await page.evaluate(({ creator, creatorId }) => {
-      const items = [...document.querySelectorAll('[role="tooltip"] section.author-item')].filter(item =>
+    let candidate = false;
+    for (let searchAttempt = 0; searchAttempt < 2 && !candidate; searchAttempt++) {
+      if (searchAttempt > 0) await page.fill(searchInput, '');
+      await page.fill(searchInput, searchAttempt > 0 && creatorId ? creatorId : creator);
+      await page.waitForFunction(({ creator, creatorId }) => [...document.querySelectorAll('[role="tooltip"] section.author-item')].some(item =>
         item.getClientRects().length && item.querySelector('p.name')?.innerText.trim() === creator &&
-        String(item.parentElement?.__vue__?.$props?.value ?? '') === creatorId);
-      if (items.length !== 1) return false;
-      items[0].click();
-      return true;
-    }, { creator, creatorId });
+        String(item.parentElement?.__vue__?.$props?.value ?? '') === creatorId), { creator, creatorId }, { timeout: wait.timeout });
+      candidate = await page.evaluate(({ creator, creatorId }) => {
+        const items = [...document.querySelectorAll('[role="tooltip"] section.author-item')].filter(item =>
+          item.getClientRects().length && item.querySelector('p.name')?.innerText.trim() === creator &&
+          String(item.parentElement?.__vue__?.$props?.value ?? '') === creatorId);
+        if (!items.length) return false;
+        const distinctIds = new Set(items.map(item => String(item.parentElement?.__vue__?.$props?.value ?? '')));
+        if (distinctIds.size !== 1) return false;
+        items[0].click();
+        return true;
+      }, { creator, creatorId });
+    }
     if (!candidate) throw new Error('达人搜索结果无法唯一核对姓名和星图ID');
     await page.waitForFunction(({ creator, creatorId }) => {
       const forms = [...document.querySelectorAll('.invite-author-by-search form')].filter(form => form.getClientRects().length);
@@ -197,6 +203,7 @@ export async function prepareCreatorAssignment({ taskId, expectedTitle, creator,
     const page = !tab ? await task.newPage() : tab.label ? task.page(tab.label) : await task.adopt(tab.page);
     if (!detail) await page.goto(origin + path);
     else if (submit || verifyOnly) await page.reload();
+    await ensureCustomerSession(page, origin + path);
     return await prepareWithInvitationRecovery(page, { taskId, expectedTitle, creator: creator.trim(), creatorId, submit, verifyOnly, freshTask, beforeCommit, withWrite });
   } finally {
     if (!managedTask) await task.handOff();
