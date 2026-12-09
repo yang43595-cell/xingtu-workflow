@@ -1,5 +1,5 @@
 import { activeStateDirectory, categoryPrefixPattern } from './config/brand.mjs';
-import { executable } from './config/machine.mjs';
+import { executable, resolveCommandInvocation } from './config/machine.mjs';
 import { categories, categoryOf, defaultCategory, triggerAdminFor } from './category.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -91,8 +91,9 @@ function parseFeishuStdout(stdout) {
 
 function feishu(method, endpoint, data, params) {
   try {
-    return parseFeishuStdout(execFileSync(executable('feishu'), feishuArgs(method, endpoint, data, params), {
-      encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024,
+    const call = resolveCommandInvocation(executable('feishu'), feishuArgs(method, endpoint, data, params));
+    return parseFeishuStdout(execFileSync(call.file, call.args, {
+      encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024, ...(call.shell ? { shell: true } : {}),
     }));
   } catch (error) {
     throw feishuFailure(error);
@@ -101,8 +102,9 @@ function feishu(method, endpoint, data, params) {
 
 async function feishuAsync(method, endpoint, data, params) {
   try {
-    const { stdout } = await execFeishu(executable('feishu'), feishuArgs(method, endpoint, data, params), {
-      encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024,
+    const call = resolveCommandInvocation(executable('feishu'), feishuArgs(method, endpoint, data, params));
+    const { stdout } = await execFeishu(call.file, call.args, {
+      encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024, ...(call.shell ? { shell: true } : {}),
     });
     return parseFeishuStdout(stdout);
   } catch (error) {

@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activeBrandId, activeStateDirectory, getBrandConfig, validateBrandConfig } from '../config/brand.mjs';
-import { executable, uploadDirectory } from '../config/machine.mjs';
+import { executable, resolveCommandInvocation, uploadDirectory } from '../config/machine.mjs';
 import { activeSheets } from '../config/workbook.mjs';
 import { readTriggerProtection } from '../registration.mjs';
 
@@ -22,7 +22,10 @@ export function runDoctor() {
   const commands = { python: ['--version'], ffmpeg: ['-version'], feishu: ['--version'],
     browser: ['skill'], scheduler: ['--help'] };
   for (const [name, args] of Object.entries(commands)) {
-    const result = spawnSync(executable(name), args, { stdio: 'ignore', timeout: 10000 });
+    const call = resolveCommandInvocation(executable(name), args);
+    const result = spawnSync(call.file, call.args, {
+      stdio: 'ignore', timeout: 10000, ...(call.shell ? { shell: true } : {}),
+    });
     console.log(`${name} ${result.status === 0 ? '可运行' : '未通过'}`);
     if (result.status !== 0) process.exitCode = 1;
   }

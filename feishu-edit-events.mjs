@@ -1,5 +1,5 @@
 import { activeBrandId, activeStateDirectory, defaultBrandId } from './config/brand.mjs';
-import { executable } from './config/machine.mjs';
+import { executable, resolveCommandInvocation } from './config/machine.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -79,7 +79,8 @@ export function wakeWorkbook(reason = '飞书推送登记表编辑', {
   if (skipWhenBatchActive && isActiveBatchWorker(workerPath)) {
     return Promise.resolve({ skipped: '星图后台批次正在运行，本轮内自动接单并在收尾后补查' });
   }
-  return execute(executable('scheduler'), ['run', workbookRefreshRule, '--reason', reason], { timeout: 12000 });
+  const call = resolveCommandInvocation(executable('scheduler'), ['run', workbookRefreshRule, '--reason', reason]);
+  return execute(call.file, call.args, { timeout: 12000, ...(call.shell ? { shell: true } : {}) });
 }
 
 export function createWorkbookWakeup({

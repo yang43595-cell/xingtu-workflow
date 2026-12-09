@@ -31,11 +31,12 @@ function assertIdle(directory) {
 }
 
 const sameLocation = (a, b) => realpathSync(a) === realpathSync(b);
+const dirSymlinkType = process.platform === 'win32' ? 'junction' : 'dir';
 
 function linkProjectState(projectState, state, stateExisted) {
   const projectEntry = entry(projectState);
   if (!projectEntry) {
-    symlinkSync(state, projectState);
+    symlinkSync(state, projectState, dirSymlinkType);
     return;
   }
   if (projectEntry.isSymbolicLink()) {
@@ -48,7 +49,7 @@ function linkProjectState(projectState, state, stateExisted) {
     rmdirSync(state);
     renameSync(projectState, state);
     try {
-      symlinkSync(state, projectState);
+      symlinkSync(state, projectState, dirSymlinkType);
     } catch (error) {
       renameSync(state, projectState);
       throw error;
@@ -71,7 +72,7 @@ function linkProjectState(projectState, state, stateExisted) {
   unlinkSync(sourceMachine);
   rmdirSync(projectState);
   try {
-    symlinkSync(state, projectState);
+    symlinkSync(state, projectState, dirSymlinkType);
   } catch (error) {
     mkdirSync(projectState, { mode: 0o700 });
     writeFileSync(sourceMachine, contents, { mode: 0o600 });
@@ -113,7 +114,7 @@ export function deploySheetTrigger({
       throw new Error('后台运行目录已有另一份回执');
     }
   } else {
-    symlinkSync(targetState, runtimeState);
+    symlinkSync(targetState, runtimeState, dirSymlinkType);
   }
 
   if (!isDefault) {

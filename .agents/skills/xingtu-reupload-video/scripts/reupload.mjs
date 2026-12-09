@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { accountFor, categoryOf } from '../../../../category.mjs';
 import { activeBrandId, activeStateDirectory as defaultStateDirectory, extractBrandFromArgs } from '../../../../config/brand.mjs';
-import { executable } from '../../../../config/machine.mjs';
+import { executable, resolveCommandInvocation } from '../../../../config/machine.mjs';
 import { sheets } from '../../../../config/workbook.mjs';
 import {
   claimedTrigger, originalSheet, readSheetTriggersAsync, readVideoTitlesAsync,
@@ -397,10 +397,12 @@ async function defaultRunBrowserWorker(payload) {
   let stdout = '';
   let stderr = '';
   try {
-    const out = await execFileAsync(executable('browser'), ['nodejs', '-e', script], {
+    const browserCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', script]);
+    const out = await execFileAsync(browserCall.file, browserCall.args, {
       encoding: 'utf8',
       timeout: 10 * 60_000,
       maxBuffer: 8 * 1024 * 1024,
+      ...(browserCall.shell ? { shell: true } : {}),
     });
     stdout = out.stdout ?? '';
     stderr = out.stderr ?? '';

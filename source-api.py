@@ -102,18 +102,20 @@ def stream_to_directory(opener, encoded_url, extension, expected_bytes, video_id
             raise ValueError("原片响应头未通过校验")
         if expected_bytes and total != expected_bytes:
             raise ValueError("原片文件大小已变化")
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=f"{video_id}-", suffix=".part", delete=False) as output:
-            temporary = Path(output.name)
-            try:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=f"{video_id}-", suffix=".part", delete=False) as output:
+                temporary = Path(output.name)
                 output.write(head)
                 shutil.copyfileobj(response, output, length=1024 * 1024)
                 output.flush()
                 if output.tell() != total:
                     raise OSError("原片下载字节数不完整")
-                finished = temporary.with_suffix(extension)
-                temporary.rename(finished)
-                return {"videoId": video_id, "path": str(finished), "bytes": total}
-            finally:
+            finished = temporary.with_suffix(extension)
+            temporary.replace(finished)
+            return {"videoId": video_id, "path": str(finished), "bytes": total}
+        finally:
+            if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
 
@@ -164,7 +166,11 @@ def resolve_video_by_name(expected_name, max_pages=15):
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8")
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
     try:
         if len(sys.argv) >= 2 and sys.argv[1] == "--verify-only":

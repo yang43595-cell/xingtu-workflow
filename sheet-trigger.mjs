@@ -1,5 +1,5 @@
 import { activeBrandId, activeStateDirectory, defaultBrandId, extractBrandFromArgs } from './config/brand.mjs';
-import { executable } from './config/machine.mjs';
+import { executable, resolveCommandInvocation } from './config/machine.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -117,6 +117,7 @@ function processAlive(pid) {
     return true;
   } catch (error) {
     if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
     throw error;
   }
 }
@@ -1385,8 +1386,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const script = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
       `const { runFromAutomation } = await import(${JSON.stringify(import.meta.url)});\n` +
       `console.log(${JSON.stringify(marker)} + JSON.stringify(await runFromAutomation(${JSON.stringify(context)})));`;
-    const runner = spawnSync(executable('browser'), ['nodejs', '-e', script], {
+    const browserCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', script]);
+    const runner = spawnSync(browserCall.file, browserCall.args, {
       encoding: 'utf8', maxBuffer: 1024 * 1024, env: { ...process.env, XINGTU_BRAND: activeBrandId },
+      ...(browserCall.shell ? { shell: true } : {}),
     });
     const output = `${runner.stdout ?? ''}\n${runner.stderr ?? ''}`;
     const line = output.split('\n').find(text => text.startsWith(marker));
@@ -1429,9 +1432,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         `const { createSheetTrigger } = await import(${JSON.stringify(import.meta.url)});\n` +
         `const { auditPublicationReviewBatch } = await import(${JSON.stringify(new URL('./publication-review.mjs', import.meta.url).href)});\n` +
         `console.log("XINGTU_AUDIT_RESULT=" + JSON.stringify(await createSheetTrigger().whileIdle(() => auditPublicationReviewBatch({ batchSize: ${idleAuditBatchSize} }))));`;
-      const runner = spawnSync(executable('browser'), ['nodejs', '-e', audit], {
+      const auditCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', audit]);
+      const runner = spawnSync(auditCall.file, auditCall.args, {
         encoding: 'utf8', timeout: idleAuditTimeoutMs, maxBuffer: 2 * 1024 * 1024,
         env: { ...process.env, XINGTU_BRAND: activeBrandId },
+        ...(auditCall.shell ? { shell: true } : {}),
       });
       const output = `${runner.stdout ?? ''}\n${runner.stderr ?? ''}`;
       const line = output.split('\n').find(text => text.startsWith('XINGTU_AUDIT_RESULT='));

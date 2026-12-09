@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { activeBrandId, activeStateDirectory, extractBrandFromArgs } from './config/brand.mjs';
-import { executable } from './config/machine.mjs';
+import { executable, resolveCommandInvocation } from './config/machine.mjs';
 import { accountFor, categoryOf, defaultCategory } from './category.mjs';
 import { customerSpace, openOrderSpace, orderPages } from './browser.mjs';
 import { confirmCustomerTaskDeliveries } from './customer-actions.mjs';
@@ -562,11 +562,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const script = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
     `const { auditPublicationReviewBatch } = await import(${JSON.stringify(import.meta.url)});\n` +
     `console.log(${JSON.stringify(marker)} + JSON.stringify(await auditPublicationReviewBatch({ forceAll: ${JSON.stringify(forceAll)}, batchSize: ${forceAll ? 'Infinity' : JSON.stringify(batchSize)} })));`;
-  const runner = spawnSync(executable('browser'), ['nodejs', '-e', script], {
+  const browserCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', script]);
+  const runner = spawnSync(browserCall.file, browserCall.args, {
     encoding: 'utf8',
     env: { ...process.env, XINGTU_BRAND: activeBrandId },
     timeout: forceAll ? 600_000 : 120_000,
     maxBuffer: 4 * 1024 * 1024,
+    ...(browserCall.shell ? { shell: true } : {}),
   });
   const output = `${runner.stdout ?? ''}\n${runner.stderr ?? ''}`;
   const line = output.split('\n').find(text => text.startsWith(marker));

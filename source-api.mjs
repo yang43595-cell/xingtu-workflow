@@ -12,7 +12,12 @@ const exec = promisify(execFile);
 const downloader = fileURLToPath(new URL('./source-api.py', import.meta.url));
 const directory = uploadDirectory;
 const previousDirectory = join(activeStateDirectory, 'api-media');
-const pythonEnv = () => ({ ...process.env, XINGTU_CATEGORY_PREFIXES: categories.join(',') });
+const pythonEnv = () => ({
+  ...process.env,
+  PYTHONUTF8: '1',
+  PYTHONIOENCODING: 'utf-8',
+  XINGTU_CATEGORY_PREFIXES: categories.join(','),
+});
 
 export function resolveApiSource(receipt, storageDirectory) {
   const videoId = videoIdFrom(receipt.videoId);

@@ -119,7 +119,7 @@ function readTextIfExists(filePath) {
 }
 
 function isEgoHelperDaemon(argv0 = process.argv[0]) {
-  return /ego Helper/i.test(String(argv0 ?? ''));
+  return /(?:^|[\\/])ego(?:[\s._-]|$)/i.test(String(argv0 ?? ''));
 }
 
 export function resolveBrandId({

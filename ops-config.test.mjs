@@ -363,3 +363,52 @@ test('对抗性回归：ego Helper 线程级品牌隔离、categories.json 空�
   });
   assert.equal(matched.row, 12);
 });
+
+test('Windows 跨平台兼容：工具候选跳过 WindowsApps 假 Python、解包 npm .cmd 避免 Node 24 EINVAL 且识别 ego lite.exe', async t => {
+  const { resolveBrandId } = await import('./config/brand.mjs');
+  const { resolveCommandInvocation } = await import('./config/machine.mjs');
+
+  const root = mkdtempSync(join(tmpdir(), 'xingtu-win32-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Windows 下 ego lite.exe 内嵌进程同样忽略残留 OS 环境变量
+  assert.equal(
+    resolveBrandId({
+      argv: [],
+      argv0: 'C:\\Users\\demo\\AppData\\Local\\Programs\\ego lite\\ego lite.exe',
+      env: { XINGTU_BRAND: 'stale-brand' },
+      globalObj: { __XINGTU_BRAND__: 'win-brand' },
+      brandFile: join(root, 'missing'),
+      machine: {},
+    }),
+    'win-brand'
+  );
+
+  // 2. Windows 工具候选跳过 WindowsApps 商店占位符并优先定位真实脚本/二进制
+  const pyCandidates = executableCandidates('python', 'C:\\Users\\demo', 'win32', {
+    APPDATA: 'C:\\Users\\demo\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
+    PATH: 'C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps;C:\\Python312',
+  });
+  assert.ok(!pyCandidates.some(item => item.includes('WindowsApps')));
+
+  // 3. Windows npm .cmd 包装脚本自动解包为 node.exe 直调目标 JS，不走 cmd.exe 避免 JSON 引号损坏与 Node 24 spawn EINVAL
+  const npmDir = join(root, 'npm');
+  const larkScript = join(npmDir, 'node_modules', '@larksuite', 'cli', 'scripts', 'run.js');
+  mkdirSync(join(npmDir, 'node_modules', '@larksuite', 'cli', 'scripts'), { recursive: true });
+  writeFileSync(larkScript, 'console.log("ok");\n');
+  const cmdShim = join(npmDir, 'lark-cli.cmd');
+  writeFileSync(
+    cmdShim,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@larksuite\\cli\\scripts\\run.js" %*\r\n'
+  );
+
+  const unwrapped = resolveCommandInvocation(cmdShim, ['api', 'POST', '/test', '--data', '{"a":"1&2"}'], {
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+  });
+  assert.equal(unwrapped.file, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(unwrapped.shell, false);
+  assert.equal(unwrapped.args[0], larkScript);
+  assert.deepEqual(unwrapped.args.slice(1), ['api', 'POST', '/test', '--data', '{"a":"1&2"}']);
+});
