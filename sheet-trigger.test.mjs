@@ -1,0 +1,1297 @@
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createSheetTrigger, runFromAutomation } from './sheet-trigger.mjs';
+import { createWorkbookWakeup, isWorkbookEdit, isXingtuQuietHours, nextXingtuOpenTime, wakeWorkbook } from './feishu-edit-events.mjs';
+import { originalSheet, sharedTaskSlot, triggerResults as R, workbookToken } from './registration.mjs';
+
+function fixture(context, change = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-trigger-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { row: 11, sequence: 10, videoId: '1000000001', name: '测试任务', publicationMode: '创建星图',
+    status: '', aiGenerated: '否', checked: true, ...change };
+  const invoked = [];
+  const state = { authorized: true, readsUntilCancel: null };
+  const trigger = createSheetTrigger({
+    path: join(directory, 'trigger.json'),
+    authorized: () => state.authorized,
+    readRows: () => {
+      if (state.readsUntilCancel !== null && --state.readsUntilCancel === 0) row.checked = false;
+      return [{ ...row }];
+    },
+    write: (index, result) => {
+      assert.equal(index, row.row);
+      row.result = result;
+    },
+    workflow: { execute: () => {} },
+    run: async options => {
+      assert.equal(row.checked, true);
+      invoked.push(options);
+      row.status = '已投稿';
+      return { status: '已投稿', platformStatus: '平台审核中' };
+    },
+  });
+  return { row, invoked, state, path: join(directory, 'trigger.json'), ...trigger };
+}
+
+for (const publicationMode of ['创建星图', '已有星图']) {
+  test(`勾选后按同一条记录跑完${publicationMode}，重复派发不重跑`, async context => {
+    const taskId = publicationMode === '已有星图' ? '7710000000000000001' : undefined;
+    const { row, watch, processRequest, invoked } = fixture(context, { publicationMode, taskId });
+    const [event] = watch();
+    assert.equal(event.subject, 'row-11');
+    assert.equal(row.result, R.queued);
+    assert.equal(watch()[0].id, event.id);
+    row.row = 12;
+    assert.deepEqual(await processRequest(event.id), { row: 12, status: '已投稿｜平台审核中' });
+    assert.equal(row.result, R.submitted);
+    await processRequest(event.id);
+    assert.equal(invoked.length, 1);
+    assert.equal(invoked[0].through, '已投稿');
+    assert.deepEqual(invoked[0].identity, {
+      sequence: 10, videoId: row.videoId, name: row.name, publicationMode, ...(taskId ? { taskId } : {}),
+    });
+    assert.deepEqual(invoked[0].allow, ['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready', 'posted']);
+    assert.deepEqual(watch(), []);
+  });
+}
+
+test('列保护缺失或勾选取消时不触发任何业务提交', async context => {
+  const { row, state, watch, processRequest, invoked } = fixture(context);
+  state.authorized = false;
+  assert.throws(() => watch(), /编辑保护/);
+  state.authorized = true;
+  const [event] = watch();
+  state.authorized = false;
+  await assert.rejects(processRequest(event.id), /编辑保护/);
+  state.authorized = true;
+  row.checked = false;
+  assert.deepEqual(watch(), []);
+  await processRequest(event.id);
+  assert.equal(row.result, R.queued);
+  assert.deepEqual(invoked, []);
+});
+
+test('领取时的回读发现勾选已取消，不触发业务', async context => {
+  const { state, watch, processRequest, invoked } = fixture(context);
+  const [event] = watch();
+  state.readsUntilCancel = 2;
+  assert.equal((await processRequest(event.id)).status, '已取消');
+  assert.deepEqual(invoked, []);
+});
+
+test('浏览器进程仍在时按批次锁区分在办订单和已完结的残留请求', context => {
+  const { row, watch, invoked, path } = fixture(context);
+  watch();
+  const [request] = JSON.parse(readFileSync(path, 'utf8')).requests;
+  writeFileSync(path, JSON.stringify({ requests: [{ ...request, pid: process.pid }] }));
+  writeFileSync(`${path}.worker`, JSON.stringify({ pid: process.pid }));
+  row.status = '已投稿';
+  assert.deepEqual(watch(), []);
+  assert.equal(row.result, R.queued);
+
+  rmSync(`${path}.worker`);
+  assert.deepEqual(watch(), []);
+  assert.equal(row.result, R.submitted);
+  assert.deepEqual(invoked, []);
+  assert.deepEqual(watch(), []);
+  assert.equal(existsSync(path), false);
+});
+
+test('排队后更换发布分支，旧勾选不会授权不同的订单', async context => {
+  const { row, watch, processRequest, invoked } = fixture(context);
+  const [event] = watch();
+  Object.assign(row, { publicationMode: '已有星图', taskId: '7710000000000000001' });
+  assert.deepEqual(watch(), []);
+  await processRequest(event.id);
+  assert.equal(row.result, R.queued);
+  assert.deepEqual(invoked, []);
+  row.checked = false;
+  assert.deepEqual(watch(), []);
+  row.checked = true;
+  assert.notEqual(watch()[0].id, event.id);
+});
+
+test('已投稿行和声明未填的记录只回显结果', async context => {
+  const { row, watch, processRequest, invoked } = fixture(context, { status: '已投稿' });
+  const [completed] = watch();
+  assert.equal((await processRequest(completed.id)).status, '已有投稿记录');
+  assert.equal(row.result, R.submitted);
+  row.checked = false;
+  assert.deepEqual(watch(), []);
+  Object.assign(row, { checked: true, status: '', aiGenerated: '' });
+  const [incomplete] = watch();
+  assert.match((await processRequest(incomplete.id)).status, /请填写/);
+  assert.deepEqual(watch(), []);
+  row.checked = false;
+  assert.deepEqual(watch(), []);
+  assert.equal(row.result, R.ai);
+  Object.assign(row, { checked: true, aiGenerated: '否', videoId: '' });
+  const [missingVideo] = watch();
+  const missingResult = await processRequest(missingVideo.id);
+  assert.match(missingResult.status, /红魔方成片 ID/);
+  assert.equal(missingResult.review, undefined);
+  assert.equal(row.result, R.sourceError);
+  assert.deepEqual(invoked, []);
+});
+
+test('文件事件只唤醒星图登记表，兼容飞书原始和精简格式', () => {
+  const type = 'drive.file.edit_v1';
+  const body = { file_token: workbookToken, file_type: 'sheet' };
+  assert.equal(isWorkbookEdit({ type, ...body }), true);
+  assert.equal(isWorkbookEdit({ header: { event_type: type }, event: body }), true);
+  assert.equal(isWorkbookEdit({ type, ...body, file_token: 'another-file' }), false);
+  assert.equal(isWorkbookEdit({ type: 'im.message.receive_v1', ...body }), false);
+  assert.equal(isWorkbookEdit({ type, ...body, file_type: 'bitable' }), false);
+});
+
+test('当飞书连续推送编辑事件时，接单正在运行期间保留下一次检查', async () => {
+  const first = Promise.withResolvers();
+  const firstFinish = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  let woken = 0;
+  const wakeup = createWorkbookWakeup({ delay: 1, wake: async () => {
+    woken++;
+    if (woken === 1) {
+      first.resolve();
+      await firstFinish.promise;
+    } else {
+      second.resolve();
+    }
+  } });
+  wakeup();
+  wakeup();
+  await first.promise;
+  wakeup();
+  wakeup();
+  firstFinish.resolve();
+  await second.promise;
+  assert.equal(woken, 2);
+});
+
+test('一条提交结果待核实时，表内另一条仍可领取并完成', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-two-triggers-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const first = { row: 19, sequence: 18, videoId: '1000335238', name: '成片一', publicationMode: '已有星图',
+    taskId: '7714951487386189866', status: '', aiGenerated: '否', checked: true };
+  const second = { ...first, row: 20, sequence: 19, videoId: '1000335239', name: '成片二', taskId: '7714949994979409939' };
+  const rows = [first, second];
+  const trigger = createSheetTrigger({
+    path: join(directory, 'queue.json'), authorized: () => true, readRows: () => rows.map(row => ({ ...row })),
+    write: (number, result) => { rows.find(row => row.row === number).result = result; },
+    workflow: { execute: () => {}, activeIdentity: () => first },
+    run: async ({ identity }) => {
+      if (identity.videoId === first.videoId) return { status: '待核实', next: 'ordered' };
+      second.status = '已投稿';
+      return { status: second.status };
+    },
+  });
+  const [one] = trigger.watch();
+  assert.equal(one.subject, 'row-19');
+  const paused = await trigger.processRequest(one.id);
+  assert.match(paused.status, /待核实/);
+  assert.equal(paused.review.type, 'order.needs-review');
+  assert.equal(paused.review.subject, 'row-19-video-1000335238');
+  assert.equal((await trigger.processRequest(one.id)).review, undefined);
+  const [two] = trigger.watch();
+  assert.equal(two.subject, 'row-20');
+  await trigger.processRequest(two.id);
+  assert.equal(first.result, R.orderError);
+  assert.equal(second.result, R.submitted);
+});
+
+test('两个品类共享同一任务 ID 也可同时领取，两单结束后统一交接', { timeout: 3000 }, async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-parallel-trigger-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const build = (category, row, sheetId, taskId) => ({ category, row, sheetId, taskId, sequence: row,
+    videoId: String(1000000000 + row), name: category, publicationMode: '已有星图', status: '', aiGenerated: '否', checked: true });
+  const soft = build('软膜', 19, '2VfYKk', '7700000000000000019');
+  const same = { ...build('抛光', 20, originalSheet, soft.taskId), checked: false };
+  const polish = { ...build('抛光', 21, originalSheet, '7700000000000000021'), checked: false };
+  const rows = [soft, same, polish];
+  const entered = new Map(rows.map(row => [row.row, Promise.withResolvers()]));
+  const releases = new Map(rows.map(row => [row.row, Promise.withResolvers()]));
+  const launches = [];
+  let handed = false;
+  const trigger = createSheetTrigger({
+    path: join(directory, 'queue.json'), readRows: () => rows.map(row => ({ ...row })), authorized: () => true, pollInterval: 5,
+    write: (row, result) => { rows.find(item => item.row === row).result = result; },
+    run: async ({ identity }) => {
+      const row = rows.find(item => item.videoId === identity.videoId);
+      launches.push(row.row);
+      entered.get(row.row).resolve();
+      await releases.get(row.row).promise;
+      row.status = '已投稿';
+      return { status: row.status };
+    },
+  });
+  const [event] = trigger.watch();
+  const batch = trigger.processBatch(event.id, () => { handed = true; });
+  await entered.get(soft.row).promise;
+  same.checked = true;
+  await entered.get(same.row).promise;
+  assert.deepEqual(launches, [soft.row, same.row]);
+  assert.deepEqual(trigger.watch(), []);
+  assert.equal((await trigger.processBatch(event.id)).status, '该请求已处理或已取消');
+  releases.get(soft.row).resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(soft.result, R.submitted);
+  assert.equal(handed, false);
+  releases.get(same.row).resolve();
+  const result = await batch;
+  assert.equal(result.status, '已投稿');
+  assert.equal(result.companions[0].row, same.row);
+  assert.equal(same.result, R.submitted);
+  assert.equal(handed, true);
+  polish.checked = true;
+  const [next] = trigger.watch();
+  assert.equal(next.subject, 'row-21');
+  releases.get(polish.row).resolve();
+  assert.equal((await trigger.processBatch(next.id)).status, '已投稿');
+  assert.deepEqual(trigger.watch(), []);
+});
+
+for (const companionCategory of ['软膜', '眼膜']) test(`软膜可与${companionCategory}的独立订单并办，并排除冲突`, { timeout: 3000 }, async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-same-category-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const rows = [1, 2, 3, 4, 5].map(n => ({ category: '软膜', sheetId: '2VfYKk', row: n + 1, sequence: n,
+    taskId: n < 3 ? '7716629170848006153' : '7716629804841582618', videoId: String(1000000000 + n),
+    name: '成片' + n, publicationMode: '已有星图', status: '', aiGenerated: '是', checked: true }));
+  if (companionCategory === '眼膜') Object.assign(rows[4], { category: '眼膜', sheetId: '2VfYKl' });
+  rows[0].orderId = rows[2].orderId = '7716754295429152806';
+  rows[3].name = '软膜-' + rows[0].name;
+  const partner = Promise.withResolvers();
+  const entered = [];
+  const trigger = createSheetTrigger({
+    path: join(directory, 'queue.json'), readRows: () => rows, authorized: () => true,
+    write: (index, value) => { rows.find(row => row.row === index).result = value; },
+    run: async ({ identity }) => {
+      const row = rows.find(item => item.videoId === identity.videoId);
+      entered.push(row.row);
+      if (row === rows[0]) await partner.promise;
+      else partner.resolve();
+      row.status = '已投稿';
+      return { status: row.status };
+    },
+  });
+  const [event] = trigger.watch();
+  const result = await trigger.processBatch(event.id);
+  assert.deepEqual(entered.toSorted(), [2, 3, 5, 6]);
+  assert.equal(result.companions.length, 3);
+  assert.ok(result.companions[0].startedAt <= result.finishedAt);
+  assert.equal(rows[2].result, undefined);
+});
+
+test('固定命令直接领取原始勾选事件，其他事件不能领单', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-direct-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'context.json');
+  const { watch, invoked, processRequest } = fixture(context);
+  const [event] = watch();
+  const request = { ...event, source: 'xingtu-sheet' };
+  writeFileSync(path, JSON.stringify({ events: [{ ...request, type: 'order.needs-review' }] }));
+  await assert.rejects(runFromAutomation(path, { processRequest }), /没有有效/);
+  assert.equal(invoked.length, 0);
+  writeFileSync(path, JSON.stringify({ events: [request] }));
+  const result = await runFromAutomation(path, { processRequest });
+  assert.equal(result.status, '已投稿｜平台审核中');
+  assert.equal(result.review, undefined);
+  assert.equal(invoked.length, 1);
+  writeFileSync(path, JSON.stringify({ events: [request, { ...request, id: 'another-order' }] }));
+  const merged = await runFromAutomation(path, { processBatch: ids => ids });
+  assert.deepEqual(merged, [request.id, 'another-order']);
+});
+
+test('正常勾选走命令，只有异常事件路由 Codex', () => {
+  const config = JSON.parse(readFileSync(new URL('./sheet-trigger.rules.json', import.meta.url)));
+  const rulesFor = type => config.rules.filter(rule => rule.when.types?.includes(type));
+  const [direct] = rulesFor('order.requested');
+  assert.equal(rulesFor('order.requested').length, 1);
+  assert.equal(config.agents[direct.to].use, 'command');
+  assert.ok(config.agents[direct.to].command.includes('run'));
+  const [review] = rulesFor('order.needs-review');
+  assert.equal(rulesFor('order.needs-review').length, 1);
+  assert.equal(config.agents[review.to].use, 'codex');
+  assert.equal(config.agents[review.to].access, 'read');
+});
+
+test('业务脚本无法加载时，独立进程仍向异常核对规则发出原请求', context => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-supervisor-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const supervisor = join(dir, 'supervise-sheet.mjs');
+  copyFileSync(new URL('./supervise-sheet.mjs', import.meta.url), supervisor);
+  writeFileSync(join(dir, 'sheet-trigger.mjs'), 'export const =');
+  const input = join(dir, 'context.json');
+  writeFileSync(input, JSON.stringify({ events: [{ source: 'xingtu-sheet', type: 'order.requested', id: 'original', subject: 'row-45' }] }));
+  const output = execFileSync(process.execPath, [supervisor, 'run'], {
+    env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: input }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.match(output, /order.needs-review/);
+  assert.match(output, /original-runner-review/);
+  assert.match(output, /row-45/);
+});
+
+test('已下单的窗口超时保留原勾选，跨轮最多延后两次，随后交异常核对', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-upload-retry-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { row: 45, sequence: 44, videoId: '12345', name: '成片', publicationMode: '已有星图',
+    taskId: '7716543802500792329', category: '抛光', sheetId: originalSheet, checked: true, aiGenerated: '否', status: '' };
+  let clock = 0;
+  const trigger = createSheetTrigger({ path: join(directory, 'requests'), now: () => clock,
+    readRows: () => [{ ...row }], authorized: () => true, write: (_, result) => { row.result = result; },
+    run: async () => { throw new Error('星图没有返回新的抖音投稿窗口'); }, wait: async () => {},
+    workflow: { execute: () => ({ next: 'video-ready', receipts: { ordered: { taskId: row.taskId } }, pending: null }) },
+  });
+  for (const minutes of [1, 5]) {
+    const [event] = trigger.watch();
+    const result = await trigger.processRequest(event.id);
+    assert.match(result.status, /原单上传/);
+    assert.deepEqual(trigger.watch(), []);
+    clock += minutes * 60_000;
+  }
+  const [last] = trigger.watch();
+  assert.equal((await trigger.processRequest(last.id)).review.type, 'order.needs-review');
+  assert.deepEqual(trigger.watch(), []);
+});
+
+test('两个品类在同一行登记相同素材时，勾选、授权和回写各走自己的子表', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-category-sheets-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const fields = { row: 2, sequence: 1, videoId: '1234567', name: '同名素材', publicationMode: '已有星图',
+    taskId: '7710000000000000001', aiGenerated: '否', checked: true, status: '' };
+  const rows = [{ ...fields, sheetId: '2VfYKk', category: '软膜' }, { ...fields, sheetId: '2VfYKl', category: '眼膜' }];
+  const processed = [];
+  const trigger = createSheetTrigger({
+    path: join(directory, 'queue.json'), readRows: () => rows.map(row => ({ ...row })),
+    authorized: sheetId => rows.some(row => row.sheetId === sheetId),
+    write: (number, result, sheetId) => { rows.find(row => row.row === number && row.sheetId === sheetId).result = result; },
+    workflow: { execute() {} },
+    run: async ({ identity }) => {
+      processed.push(identity.sheetId);
+      const row = rows.find(row => row.sheetId === identity.sheetId);
+      row.status = '已投稿';
+      return { status: row.status };
+    },
+  });
+  for (const row of rows) {
+    const [event] = trigger.watch();
+    assert.equal(row.result, R.queued);
+    await trigger.processRequest(event.id);
+    assert.equal(row.result, R.submitted);
+  }
+  assert.deepEqual(processed, rows.map(row => row.sheetId));
+  assert.deepEqual(trigger.watch(), []);
+});
+
+
+test('已勾选的复用行在任务发布前等待，取得 ID 后无需重新勾选', async context => {
+  const { row, watch, processRequest, invoked } = fixture(context, { publicationMode: '', taskId: '' });
+  assert.deepEqual(watch(), []);
+  assert.equal(row.result, R.waitingId);
+  Object.assign(row, { publicationMode: '已有星图', taskId: '7710000000000000001' });
+  const [event] = watch();
+  await processRequest(event.id);
+  assert.equal(invoked.length, 1);
+});
+
+test('新任务按品类各分给第一条等候成片，重试跳过已同步任务，之后才预填空行', () => {
+  const headers = ['成片名称', '红魔方成片 ID', '发布形式', '星图任务 ID', '抖音订单 ID', '流程状态', '品类', '触发结果'];
+  const rows = [headers, [], ['自己发', '1', '创建星图'], ['成片甲', '2'], ['成片乙', '3', '已有星图']];
+  const first = '7710000000000000001', second = '7710000000000000002';
+  assert.equal(sharedTaskSlot(rows, '软膜', first).row, 4);
+  rows[3][3] = first;
+  assert.equal(sharedTaskSlot(rows, '软膜', first), null);
+  assert.equal(sharedTaskSlot(rows, '软膜', second).row, 5);
+  rows[4][3] = second;
+  assert.equal(sharedTaskSlot(rows, '软膜', '7710000000000000003').row, 2);
+});
+
+test('暂时性浏览器错误在同一已勾选请求内续跑，成功后无模型复核事件', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-retry-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { row: 4, sequence: 3, videoId: '1000336506', name: '软膜成片', category: '软膜', sheetId: '2VfYKk',
+    publicationMode: '创建星图', status: '', aiGenerated: '是', checked: true };
+  let attempts = 0;
+  const trigger = createSheetTrigger({
+    path: join(directory, 'trigger.json'), readRows: () => [{ ...row }], authorized: () => true,
+    write: (_row, result) => { row.result = result; }, wait: async () => {},
+    run: async ({ identity }) => {
+      assert.equal(identity.sheetId, row.sheetId);
+      if (++attempts === 1) throw new Error('page.waitForFunction timed out');
+      row.status = '已投稿';
+      return { status: '已投稿', platformStatus: '平台审核中' };
+    },
+  });
+  const [event] = trigger.watch();
+  const result = await trigger.processRequest(event.id);
+  assert.equal(attempts, 2);
+  assert.equal(result.review, undefined);
+  assert.equal(row.result, R.submitted);
+});
+
+test('预热订单持有原授权，等待期间不挡其他品类，到期从原订单续跑', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-preheat-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const soft = { row: 50, sequence: 49, videoId: '1000336926', name: '软膜成片', category: '软膜', sheetId: '2VfYKk',
+    taskId: '7716605497801195529', publicationMode: '创建星图', status: '', aiGenerated: '是', checked: true };
+  const polish = { ...soft, row: 38, sequence: 37, videoId: '1000336583', name: '抛光成片', category: '抛光', sheetId: originalSheet,
+    publicationMode: '已有星图', checked: false };
+  const rows = [soft, polish];
+  let now = 0;
+  let warming = true;
+  let opensAt;
+  const invocations = [];
+  const trigger = createSheetTrigger({
+    path: join(directory, 'trigger.json'), readRows: () => rows.map(x => ({ ...x })), authorized: () => true, now: () => now,
+    write: (row, result) => { rows.find(x => x.row === row).result = result; },
+    run: async ({ identity }) => {
+      invocations.push(identity.videoId);
+      if (identity.videoId === soft.videoId && warming) return { status: '预热中', next: 'enrolled', opensAt };
+      rows.find(x => x.videoId === identity.videoId).status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [first] = trigger.watch();
+  assert.match((await trigger.processRequest(first.id)).status, /预热中/);
+  assert.equal(soft.result, R.preheat);
+  assert.deepEqual(trigger.watch(), []);
+  now = 5 * 60 * 1000;
+  polish.checked = true;
+  const [second] = trigger.watch();
+  await trigger.processRequest(second.id);
+  const [firstCheck] = trigger.watch();
+  await trigger.processRequest(firstCheck.id);
+  now += 9 * 60_000;
+  assert.deepEqual(trigger.watch(), []);
+  now += 60_000;
+  opensAt = now + 45 * 60_000;
+  const [secondCheck] = trigger.watch();
+  await trigger.processRequest(secondCheck.id);
+  now = opensAt - 1;
+  assert.deepEqual(trigger.watch(), []);
+  now = opensAt;
+  warming = false;
+  const [resumed] = trigger.watch();
+  assert.notEqual(resumed.id, first.id);
+  await trigger.processRequest(resumed.id);
+  assert.equal(soft.result, R.submitted);
+  assert.deepEqual(invocations, [soft.videoId, polish.videoId, soft.videoId, soft.videoId, soft.videoId]);
+});
+
+test('预热转入满页重试后清除跨阶段标记并恢复正常队列优先级', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-wait-transition-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const waiting = { row: 2, sequence: 1, videoId: '1000000001', name: '原单', category: '软膜', sheetId: '2VfYKk',
+    taskId: '7710000000000000001', publicationMode: '已有星图', status: '', aiGenerated: '是', checked: true };
+  const fresh = { ...waiting, row: 3, sequence: 2, videoId: '1000000002', name: '新单', taskId: '7710000000000000002', checked: false };
+  const rows = [waiting, fresh];
+  const path = join(directory, 'queue.json');
+  let clock = 0, attempt = 0;
+  const trigger = createSheetTrigger({ path, now: () => clock, readRows: () => rows.map(row => ({ ...row })),
+    authorized: () => true, write: (row, value) => { rows.find(item => item.row === row).result = value; },
+    run: async () => {
+      if (attempt++ === 0) return { status: '预热中', next: 'enrolled', opensAt: 1 };
+      throw new Error('Page budget reached (8/8) in space 星图客户-软膜-测试');
+    },
+  });
+  const [initial] = trigger.watch();
+  const queued = JSON.parse(readFileSync(path));
+  Object.assign(queued.requests[0], { capacityRetries: 3, capacityUntil: 999, capacitySpace: '旧空间' });
+  writeFileSync(path, JSON.stringify(queued));
+  await trigger.processRequest(initial.id);
+  let request = JSON.parse(readFileSync(path)).requests[0];
+  assert.equal(request.preheatChecks, 1);
+  assert.equal(request.capacityRetries, undefined);
+  assert.equal(request.capacityUntil, undefined);
+  assert.equal(request.capacitySpace, undefined);
+
+  clock = request.notBefore;
+  const [preheat] = trigger.watch();
+  await trigger.processRequest(preheat.id);
+  request = JSON.parse(readFileSync(path)).requests[0];
+  assert.equal(waiting.result, R.capacity);
+  assert.equal(request.preheatChecks, undefined);
+  assert.equal(request.capacityRetries, 1);
+
+  fresh.checked = true;
+  clock = request.notBefore;
+  const [next] = trigger.watch();
+  assert.equal(next.subject, 'row-2');
+});
+
+test('旧投稿仍有勾选时优先领取新单，已有完成回执不再派发', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-new-before-history-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const old = { row: 2, sequence: 1, videoId: '1000000001', name: '旧单', publicationMode: '创建星图',
+    status: '已投稿', aiGenerated: '否', checked: true, result: '完成' };
+  const history = { ...old, row: 3, sequence: 2, videoId: '1000000002', result: '' };
+  const fresh = { ...old, row: 20, sequence: 19, videoId: '1000000020', status: '', result: '' };
+  const resumed = { ...fresh, row: 21, sequence: 20, videoId: '1000000021', name: '恢复单', result: '收到' };
+  const rows = [old, history, fresh, resumed];
+  const trigger = createSheetTrigger({
+    path: join(directory, 'trigger.json'), readRows: () => rows.map(x => ({ ...x })), authorized: () => true,
+    write: (row, result) => { rows.find(x => x.row === row).result = result; },
+    run: async ({ identity }) => {
+      rows.find(row => row.videoId === identity.videoId).status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [resumedEvent] = trigger.watch();
+  assert.equal(resumedEvent.subject, 'row-21');
+  await trigger.processRequest(resumedEvent.id);
+  const [first] = trigger.watch();
+  assert.equal(first.subject, 'row-20');
+  await trigger.processRequest(first.id);
+  const [second] = trigger.watch();
+  assert.equal(second.subject, 'row-3');
+  await trigger.processRequest(second.id);
+  assert.deepEqual(trigger.watch(), []);
+});
+
+test('同优先级下先领取最近未办理的眼膜，保留表内行序', context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-rotation-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'queue.json');
+  const rows = ['抛光', '抛光', '眼膜', '眼膜'].map((category, i) => ({
+    category, sheetId: category === '眼膜' ? '2VfYKl' : originalSheet, row: i + 2,
+    sequence: i, videoId: String(10000000 + i), checked: true, name: '任务' + i,
+    publicationMode: '创建星图', status: '',
+  }));
+  writeFileSync(path + '.consumed', JSON.stringify([{ identity: rows[0], row: rows[0].row }]));
+  const trigger = createSheetTrigger({ path, readRows: () => rows, authorized: () => true,
+    write: (row, result) => { rows.find(item => item.row === row).result = result; } });
+  assert.equal(trigger.watch()[0].subject, 'row-4');
+});
+
+test('空间临时满额时按同一行回执延后续办，取消勾选会取消重试', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-capacity-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { row: 2, sequence: 1, category: '眼膜', sheetId: '2VfYKl', name: '眼膜成片', videoId: '1000000001',
+    taskId: '7716517895976697907', publicationMode: '已有星图', aiGenerated: '否', checked: true, status: '' };
+  let now = 0;
+  let calls = 0;
+  const trigger = createSheetTrigger({ path: join(directory, 'queue.json'), readRows: () => [{ ...row }],
+    now: () => now, authorized: () => true, write: (_, value) => { row.result = value; },
+    run: async () => { calls++; throw new Error('Page budget reached (8/8)'); } });
+  for (const minutes of [1, 5, 15, 30, 30]) {
+    const [event] = trigger.watch();
+    const result = await trigger.processRequest(event.id);
+    assert.match(result.status, new RegExp('页面暂满，' + minutes + ' 分钟'));
+    assert.equal(result.review, undefined);
+    assert.deepEqual(trigger.watch(), []);
+    now += minutes * 60000;
+  }
+  const [retry] = trigger.watch();
+  row.checked = false;
+  await trigger.processRequest(retry.id);
+  assert.equal(calls, 5);
+});
+
+test('回执写锁繁忙时保留原授权，跨轮续办耗尽后可恢复同一已领取行', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-lock-retry-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { row: 31, sequence: 30, category: '眼膜', sheetId: '2VfYKl', name: '眼膜成片', videoId: '1000323128',
+    taskId: '7716562745017696283', publicationMode: '已有星图', aiGenerated: '是', checked: true, status: '' };
+  const target = { sheetId: row.sheetId, row: row.row, videoId: row.videoId };
+  let clock = 0;
+  let calls = 0;
+  const trigger = createSheetTrigger({ path: join(directory, 'requests'), now: () => clock,
+    readRows: () => [{ ...row }], authorized: () => true, write: (_, value) => { row.result = value; },
+    workflow: { execute: () => ({ next: 'assigned', pending: { stage: 'assigned' } }) },
+    run: async ({ identity }) => {
+      assert.equal(identity.taskId, row.taskId);
+      if (++calls <= 3) throw new Error('已有流程正在写状态');
+      row.status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  for (const minutes of [1, 5]) {
+    const [event] = trigger.watch();
+    assert.match((await trigger.processRequest(event.id)).status, /回执写入繁忙/);
+    assert.deepEqual(trigger.watch(), []);
+    clock += minutes * 60_000;
+  }
+  const [last] = trigger.watch();
+  assert.equal((await trigger.processRequest(last.id)).review.type, 'order.needs-review');
+  assert.deepEqual(trigger.watch(), []);
+  assert.deepEqual(trigger.resumeReceived([{ ...target, videoId: '1' }]).resumed, []);
+  assert.deepEqual(trigger.resumeReceived([target]).resumed, [target]);
+  assert.deepEqual(trigger.resumeReceived([target]).resumed, []);
+  const [resumed] = trigger.watch();
+  await trigger.processRequest(resumed.id);
+  assert.equal(row.result, R.submitted);
+});
+
+test('在办订单卡住时，另一聊天的原单续办由本批次立即领取', { timeout: 3000 }, async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-resume-in-batch-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const makeRow = (row, videoId) => ({ row, sequence: row - 1, sheetId: originalSheet, category: '抛光',
+    videoId, name: `成片 ${row}`, publicationMode: '创建星图', status: '', aiGenerated: '否', checked: true });
+  const slow = makeRow(2, '1000000001');
+  const paused = makeRow(3, '1000000002');
+  const rows = [paused];
+  const slowStarted = Promise.withResolvers();
+  const finishSlow = Promise.withResolvers();
+  const resumed = Promise.withResolvers();
+  let first = true;
+  const config = { path: join(directory, 'queue'), pollInterval: 5, maxConcurrency: 2,
+    readRows: () => rows.map(row => ({ ...row })), authorized: () => true,
+    write: (row, result) => {
+      rows.find(item => item.row === row).result = result;
+      if (row === paused.row && result === R.submitted) resumed.resolve();
+    },
+    workflow: { execute: () => ({ next: 'ordered' }) },
+    run: async ({ identity }) => {
+      const row = rows.find(item => item.videoId === identity.videoId);
+      if (row === paused && first) {
+        first = false;
+        return { status: '待人工核对' };
+      }
+      if (row === slow) {
+        slowStarted.resolve();
+        await finishSlow.promise;
+      }
+      row.status = '已投稿';
+      return { status: '已投稿' };
+    },
+  };
+  const batch = createSheetTrigger(config);
+  assert.ok((await batch.processRequest(batch.watch()[0].id)).review);
+  rows.push(slow);
+  const batchRun = batch.processBatch(batch.watch()[0].id);
+  await slowStarted.promise;
+  const target = { sheetId: paused.sheetId, row: paused.row, videoId: paused.videoId };
+  const otherChat = createSheetTrigger({ ...config, run: () => assert.fail('应由在办批次接手') });
+  assert.deepEqual(otherChat.resumeReceived([target]).accepted, [target]);
+  try {
+    await resumed.promise;
+    assert.equal(slow.status, '');
+  } finally {
+    finishSlow.resolve();
+  }
+  await batchRun;
+  assert.equal(slow.result, R.submitted);
+});
+
+test('审核巡检等待平台时仍可领取登记行', async context => {
+  const { row, watch, processBatch, whileIdle } = fixture(context, { checked: false });
+  const finishAudit = Promise.withResolvers();
+  const audit = whileIdle(() => finishAudit.promise);
+  try {
+    row.checked = true;
+    const [event] = watch();
+    assert.ok(event);
+    await processBatch(event.id);
+    assert.equal(row.result, R.submitted);
+  } finally {
+    finishAudit.resolve();
+    await audit;
+  }
+});
+
+test('投稿阶段的本轮重试耗尽后提示核对，原单不再排队', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-post-recheck-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { row: 27, sequence: 26, category: '眼膜', sheetId: '2VfYKl', name: '眼膜成片', videoId: '1000334937',
+    taskId: '7716559369479766066', publicationMode: '已有星图', aiGenerated: '是', checked: true, status: '待发布' };
+  const trigger = createSheetTrigger({ path: join(directory, 'requests'),
+    readRows: () => [{ ...row }], authorized: () => true, write: (_, value) => { row.result = value; }, wait: async () => {},
+    workflow: { execute: command => {
+      assert.equal(command, 'publish-status');
+      return { next: 'verify-post', pending: { defaultCover: true } };
+    } },
+    run: async ({ onStage }) => {
+      onStage('posted');
+      throw new Error('page.goto timed out waiting for task detail');
+    },
+  });
+  const [first] = trigger.watch();
+  const result = await trigger.processRequest(first.id);
+  assert.equal(result.review.type, 'order.needs-review');
+  assert.equal(row.result, R.publishError);
+  assert.deepEqual(trigger.watch(), []);
+});
+
+test('飞书暂时失败保留原勾选跨轮核验，已投稿行只补完成状态', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-feishu-recovery-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'requests');
+  const row = { row: 24, sequence: 23, category: '抛光', sheetId: originalSheet, videoId: '1000000001',
+    name: '测试成片', publicationMode: '已有星图', taskId: '7710000000000000001', status: '待发布',
+    aiGenerated: '否', checked: true };
+  let clock = 0, passes = 0, publications = 0, missingM = true;
+  const unavailable = () => Object.assign(new Error('模拟飞书暂时不可用'), { code: 'XINGTU_FEISHU_TRANSIENT' });
+  const config = {
+    path, now: () => clock, readRows: () => [{ ...row }], authorized: () => true,
+    write: (_, value) => {
+      if (value === R.submitted && missingM) {
+        missingM = false;
+        throw unavailable();
+      }
+      row.result = value;
+    },
+    run: async ({ identity, onStage }) => {
+      assert.equal(identity.videoId, row.videoId);
+      onStage('posted');
+      if (++passes === 1) {
+        publications++;
+        throw unavailable();
+      }
+      row.status = '已投稿';
+      return { status: '已投稿' };
+    },
+  };
+  const first = createSheetTrigger(config);
+  const [event] = first.watch();
+  assert.match((await first.processRequest(event.id)).status, /飞书暂时不可用/);
+  assert.equal(row.result, R.feishuRetry);
+  assert.deepEqual(first.watch(), []);
+  clock += 60_000;
+  const second = createSheetTrigger(config);
+  const [retry] = second.watch();
+  assert.notEqual(retry.id, event.id);
+  assert.match((await second.processRequest(retry.id)).status, /飞书暂时不可用/);
+  assert.notEqual(row.result, R.feishuRetry);
+  assert.deepEqual(second.watch(), []);
+  assert.equal(row.result, R.submitted);
+  assert.equal(publications, 1);
+  assert.equal(passes, 2);
+  assert.equal(existsSync(path), false);
+});
+
+test('派发撞上运行租约后，原队首在下一分钟用新事件再次派发', async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-dispatch-retry-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'requests');
+  const row = { row: 11, sequence: 10, videoId: '1000000001', name: '成片', publicationMode: '创建星图',
+    status: '', aiGenerated: '否', checked: true };
+  let clock = 0;
+  let submissions = 0;
+  const trigger = createSheetTrigger({ path, now: () => clock, readRows: () => [{ ...row }], authorized: () => true,
+    write: (_, value) => { row.result = value; },
+    run: async () => { submissions++; row.status = '已投稿'; return { status: '已投稿' }; },
+  });
+  const [first] = trigger.watch();
+  writeFileSync(`${path}.worker`, JSON.stringify({ pid: process.pid }));
+  assert.equal((await trigger.processBatch(first.id)).status, '星图后台正在办理');
+  rmSync(`${path}.worker`);
+  clock += 60_000;
+  const [renewed] = trigger.watch();
+  assert.notEqual(renewed.id, first.id);
+  assert.equal(renewed.subject, first.subject);
+  await trigger.processBatch(first.id);
+  await trigger.processBatch(renewed.id);
+  assert.equal(submissions, 1);
+  assert.equal(row.result, R.submitted);
+});
+
+test('软膜、抛光和眼膜各占四个执行位，每个品类独立补单', { timeout: 4000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-category-pool-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rows = ['软膜', '抛光', '眼膜'].flatMap((category, c) => Array.from({ length: 5 }, (_, i) => ({
+    category, sheetId: ['2VfYKk', originalSheet, '2VfYKl'][c], row: i + 2, sequence: i + 1,
+    videoId: String(1000000000 + c * 10 + i), name: category + '成片' + i,
+    publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  })));
+  const entered = rows.map(() => Promise.withResolvers());
+  const release = rows.map(() => Promise.withResolvers());
+  const active = new Set();
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'), readRows: () => rows, authorized: () => true, pollInterval: 5,
+    write: (r, value, sheet) => { rows.find(x => x.sheetId === sheet && x.row === r).result = value; },
+    run: async ({ identity }) => {
+      const i = rows.findIndex(x => x.videoId === identity.videoId);
+      active.add(i);
+      entered[i].resolve();
+      await release[i].promise;
+      active.delete(i);
+      rows[i].status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [event] = trigger.watch();
+  const batch = trigger.processBatch(event.id);
+  try {
+    const expected = new Set([0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13]);
+    await Promise.all([...expected].map(i => entered[i].promise));
+    assert.deepEqual(active, expected);
+    for (const first of [10, 0, 5]) {
+      release[first].resolve();
+      await entered[first + 4].promise;
+      expected.delete(first);
+      expected.add(first + 4);
+      assert.deepEqual(active, expected);
+    }
+  } finally {
+    release.forEach(x => x.resolve());
+  }
+  assert.equal((await batch).companions.length, 14);
+  assert.ok(rows.every(row => row.result === R.submitted));
+});
+
+test('弹窗遮挡、查重超时和关页按原勾选跨轮续办；真歧义才提示核对', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-page-timeout-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const row = { category: '软膜', sheetId: '2VfYKk', row: 66, sequence: 65,
+    videoId: '1000337893', name: '测试成片', publicationMode: '创建星图', checked: true, aiGenerated: '否', status: '' };
+  let time = 0, message;
+  const trigger = createSheetTrigger({ path: join(dir, 'queue'), authorized: () => true, readRows: () => [row],
+    write: (_, value) => { row.result = value; }, wait: async () => {}, now: () => time,
+    workflow: { execute: () => ({ next: 'form-ready', pending: null }) },
+    run: async ({ identity }) => { assert.equal(identity.videoId, row.videoId); throw new Error(message); } });
+  for (const [minutes, error] of [
+    [1, 'page.click timed out after 3009ms: dialog intercepts pointer events'],
+    [5, 'page.waitForFunction timed out after 15000ms'],
+    [15, 'page p102 was closed'],
+    [30, 'CDP request timed out: Target.activateTarget'],
+    [30, 'CDP request timed out: Target.activateTarget'],
+  ]) {
+    message = error;
+    const [event] = trigger.watch();
+    const result = await trigger.processRequest(event.id);
+    assert.equal(result.review, undefined);
+    assert.match(result.status, new RegExp(minutes + ' 分钟'));
+    assert.equal(row.result, R.pageRetry);
+    assert.deepEqual(trigger.watch(), []);
+    time += minutes * 60000;
+  }
+  message = '任务管理存在多个同名任务';
+  const [event] = trigger.watch();
+  assert.equal((await trigger.processRequest(event.id)).review.type, 'order.needs-review');
+  assert.deepEqual(trigger.watch(), []);
+});
+
+test('释放真实页面只唤醒同空间的满页等待，保留预热和其他空间的等待', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-wake-space-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'queue.json');
+  const rows = Array.from({ length: 4 }, (_, i) => ({ row: i+2, sequence: i+1, name: '软膜任务'+i,
+    sheetId: '2VfYKk', category: '软膜', videoId: String(1000000000+i), publicationMode: '创建星图',
+    checked: true, aiGenerated: '否', status: '', result: i === 3 ? R.preheat : R.capacity }));
+  const requests = rows.map((row, i) => ({ row: row.row, identity: { ...row }, event: { id: 'job'+i },
+    notBefore: i ? 60000 : 0, capacityUntil: 60000, capacityRetries: 1,
+    capacitySpace: i === 2 ? '星图客户-软膜-2VfYKk-1000000002' : '"星图客户-软膜-2VfYKk-1000000001".'  }));
+  writeFileSync(path, JSON.stringify({ requests }));
+  const trigger = createSheetTrigger({ path, readRows: () => rows, now: () => 100, authorized: () => true,
+    write: (row, value) => { rows.find(r => r.row === row).result = value; },
+    run: async options => { options.onPagesReleased('星图客户-软膜-2VfYKk-1000000001', 2); rows[0].status = '已投稿'; return { status: '已投稿' }; } });
+  await trigger.processRequest('job0');
+  assert.deepEqual(JSON.parse(readFileSync(path)).requests.map(x => x.notBefore), [100, 60000, 60000]);
+});
+
+test('单品无其他品竞争时直接吃满十二并发一轮到底，待发布旧单共享同池十二上限', { timeout: 4000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-unified-soft-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rows = Array.from({ length: 13 }, (_, i) => ({
+    category: '软膜', sheetId: '2VfYKk', row: i + 2, sequence: i + 1, videoId: String(1000000000 + i),
+    name: '软膜素材' + i, publicationMode: '创建星图', aiGenerated: '是', checked: true,
+    status: i === 3 ? '待发布' : '', taskId: i === 3 ? '104' : '', orderId: i === 3 ? '204' : '',
+  }));
+  const entered = rows.map(() => Promise.withResolvers());
+  const releases = rows.map(() => Promise.withResolvers());
+  const active = new Set();
+  let peak = 0;
+  const trigger = createSheetTrigger({ path: join(dir, 'queue.json'), readRows: () => rows.map(r => ({ ...r })), authorized: () => true,
+    pollInterval: 5, write: (row, value) => { rows[row - 2].result = value; },
+    run: async options => {
+      assert.equal(options.deferReadyPost, undefined);
+      assert.equal(options.trialSpace, undefined);
+      assert.equal(options.through, '已投稿');
+      const idx = options.identity.sequence - 1;
+      active.add(idx);
+      peak = Math.max(peak, active.size);
+      entered[idx].resolve();
+      await releases[idx].promise;
+      active.delete(idx);
+      rows[idx].status = '已投稿';
+      return { status: '已投稿' };
+    } });
+  const [event] = trigger.watch();
+  const batch = trigger.processBatch(event.id);
+  const firstWaveExpected = [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+  try {
+    // 12 empty-status rows enter wave 1 for a single product; row 3 ('待发布') waits for slot 12
+    await Promise.all(firstWaveExpected.map(i => entered[i].promise));
+    assert.deepEqual(active, new Set(firstWaveExpected));
+    releases[0].resolve();
+    await entered[3].promise;
+    assert.deepEqual(active, new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]));
+    assert.equal(peak, 12);
+  } finally {
+    releases.forEach(r => r.resolve());
+  }
+  const result = await batch;
+  assert.equal(result.companions.length, 12);
+  assert.equal(peak, 12);
+  assert.ok(rows.every(row => row.status === '已投稿' && row.result === R.submitted));
+});
+
+test('独立投稿核实回写后，旧暂停请求自动核销', t => {
+  const { watch, row, path } = fixture(t);
+  const [event] = watch();
+  const queue = JSON.parse(readFileSync(path));
+  queue.requests[0].blocked = true;
+  writeFileSync(path, JSON.stringify(queue));
+  row.status = '已投稿';
+  row.result = R.submitted;
+  assert.deepEqual(watch(), []);
+  assert.equal(existsSync(path), false);
+});
+
+test('指定实单提前重试满页等待复用原事件，保留唯一请求', t => {
+  const { watch, row, path, resumeReceived } = fixture(t);
+  watch();
+  const q = JSON.parse(readFileSync(path));
+  const item = q.requests[0];
+  item.notBefore = Date.now() + 60000;
+  Object.assign(item, { capacityRetries: 1, capacityUntil: item.notBefore });
+  writeFileSync(path, JSON.stringify(q));
+  writeFileSync(path + '.consumed', JSON.stringify([{ row: row.row, identity: item.identity }]));
+  row.result = R.capacity;
+  const target = { row: row.row, sheetId: row.sheetId, videoId: row.videoId };
+  assert.equal(resumeReceived([target], { retryCapacity: true }).resumed.length, 1);
+  const restored = JSON.parse(readFileSync(path)).requests;
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].event.id, item.event.id);
+  assert.ok(restored[0].notBefore <= Date.now());
+});
+
+test('预热等待在夜间或零点开放时间自动对齐早上 10:00，并支持提前唤醒预热请求', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-preheat-10am-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'queue.json');
+  let clock = Date.parse('2026-12-08T23:55:00+08:00');
+  const t1000NextDay = Date.parse('2026-12-09T10:00:00+08:00');
+  const t0000AfterNext = Date.parse('2026-12-10T00:00:00+08:00');
+  const t1000AfterNext = Date.parse('2026-12-10T10:00:00+08:00');
+  let opensAt;
+  const row = {
+    category: '软膜', sheetId: '2VfYKk', row: 102, sequence: 101, videoId: '1000338281',
+    name: '软膜预热单', publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  };
+  const trigger = createSheetTrigger({
+    path,
+    quietHours: true,
+    now: () => clock,
+    readRows: () => [{ ...row }],
+    authorized: () => true,
+    write: (_, val) => { row.result = val; },
+    run: async () => ({ status: '预热中', next: 'enrolled', opensAt }),
+  });
+
+  // 23:55 退避 20 分钟本会落入 00:15 零点时段，自动对齐到次日 10:00
+  const [first] = trigger.watch();
+  const q0 = JSON.parse(readFileSync(path));
+  q0.requests[0].preheatChecks = 2;
+  writeFileSync(path, JSON.stringify(q0));
+  writeFileSync(path + '.consumed', JSON.stringify([{ row: row.row, identity: q0.requests[0].identity }]));
+  await trigger.processRequest(first.id);
+  assert.equal(JSON.parse(readFileSync(path)).requests[0].notBefore, t1000NextDay);
+
+  // 即便 opensAt 返回次日零点 00:00，也对齐到次日早上 10:00，并可通过 retryPreheat 立即唤醒
+  clock = t1000NextDay;
+  opensAt = t0000AfterNext;
+  const [second] = trigger.watch();
+  await trigger.processRequest(second.id);
+  assert.equal(JSON.parse(readFileSync(path)).requests[0].notBefore, t1000AfterNext);
+
+  const target = { sheetId: row.sheetId, row: row.row, videoId: row.videoId };
+  assert.equal(trigger.resumeReceived([target], { retryPreheat: true }).resumed.length, 1);
+  const awakened = JSON.parse(readFileSync(path)).requests[0];
+  assert.equal(awakened.notBefore, clock);
+  assert.equal(awakened.preheatChecks, undefined);
+});
+
+test('飞书编辑推送触发短暂 watch 持锁查表期间，processBatch 等待锁释放后无缝接管不丢单', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-watch-lock-handoff-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'queue.json');
+  const row = {
+    category: '软膜', sheetId: '2VfYKk', row: 106, sequence: 105, videoId: '1000338327',
+    name: '软膜接管测试', publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  };
+  const trigger = createSheetTrigger({
+    path,
+    pollInterval: 10,
+    readRows: () => [{ ...row }],
+    authorized: () => true,
+    write: (_, val) => { row.result = val; },
+    run: async () => { row.status = '已投稿'; return { status: '已投稿' }; },
+  });
+  const [event] = trigger.watch();
+  // 模拟飞书推送触发的短暂 watch 进程正持有锁
+  writeFileSync(`${path}.worker`, JSON.stringify({ pid: process.pid, role: 'watch' }));
+  setTimeout(() => { try { rmSync(`${path}.worker`, { force: true }); } catch {} }, 40);
+  const result = await trigger.processBatch(event.id);
+  assert.equal(result.row, 106);
+  assert.equal(row.status, '已投稿');
+  assert.equal(row.result, R.submitted);
+});
+
+test('同一单的中间进度合并写入，完成后不回写迟到进度', { timeout: 2500 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-display-batch-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const row = { category: '软膜', sheetId: '2VfYKk', row: 2, sequence: 1, videoId: '1000000001',
+    name: '软膜进度测试', publicationMode: '创建星图', aiGenerated: '否', checked: true, status: '' };
+  const seen = [];
+  const progress = Promise.withResolvers();
+  const trigger = createSheetTrigger({ path: join(directory, 'queue.json'), readRows: () => [{ ...row }],
+    authorized: () => true, pollInterval: 5, write: (_, result) => {
+      seen.push(result);
+      row.result = result;
+      if (result === R.upload) progress.resolve();
+    }, run: async options => {
+      options.onStage('source-verified');
+      options.onStage('video-ready');
+      await progress.promise;
+      options.onStage('posted');
+      row.status = '已投稿';
+      return { status: '已投稿' };
+    } });
+  const [event] = trigger.watch();
+  await trigger.processBatch(event.id);
+  assert.ok(seen.includes(R.upload));
+  assert.ok(!seen.includes(R.source));
+  assert.equal(seen.at(-1), R.submitted);
+});
+
+test('三品类首波十二单批量准入仅做一轮保护校验与两轮整表读取', { timeout: 5000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-twelve-orders-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const categories = [
+    { category: '软膜', sheetId: '2VfYKk' },
+    { category: '抛光', sheetId: originalSheet },
+    { category: '眼膜', sheetId: '2VfYKl' },
+  ];
+  const rows = categories.flatMap(({ category, sheetId }, c) =>
+    Array.from({ length: 4 }, (_, i) => ({
+      category, sheetId, row: i + 2, sequence: i + 1,
+      videoId: String(1000000000 + c * 10 + i), name: `${category}成片${i}`,
+      publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+    })));
+  const entered = new Set();
+  let reads = 0;
+  let checks = 0;
+  const allStarted = Promise.withResolvers();
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'),
+    readRows: () => { reads++; return rows.map(row => ({ ...row })); },
+    authorized: () => { checks++; return true; },
+    pollInterval: 5,
+    write: (r, value, sheetId) => { rows.find(item => item.sheetId === sheetId && item.row === r).result = value; },
+    run: async ({ identity }) => {
+      entered.add(`${identity.sheetId}:${identity.videoId}`);
+      if (entered.size === 12) {
+        assert.equal(checks, 3);
+        assert.equal(reads, 2);
+        allStarted.resolve();
+      }
+      await allStarted.promise;
+      rows.find(row => row.videoId === identity.videoId).status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [event] = trigger.watch();
+  reads = 0;
+  checks = 0;
+  const result = await trigger.processBatch(event.id);
+  assert.equal(result.companions.length, 11);
+  assert.equal(entered.size, 12);
+});
+
+test('多条到期预热订单在同一轮批量准入，且优先让位给新勾选普通单', { timeout: 4000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-batch-preheat-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'queue.json');
+  const rows = [
+    ...Array.from({ length: 3 }, (_, i) => ({
+      category: '软膜', sheetId: '2VfYKk', row: i + 2, sequence: i + 1, videoId: String(1000000100 + i),
+      name: '预热单' + i, publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '', result: R.preheat,
+    })),
+    {
+      category: '软膜', sheetId: '2VfYKk', row: 10, sequence: 9, videoId: '1000000199',
+      name: '新普通单', publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '', result: '',
+    },
+  ];
+  const requests = rows.slice(0, 3).map((row, i) => ({
+    row: row.row, identity: { ...row }, event: { id: 'preheat-' + i, type: 'order.requested', subject: `row-${row.row}` },
+    preheatChecks: 2, notBefore: 0,
+  }));
+  writeFileSync(path, JSON.stringify({ requests }));
+  writeFileSync(path + '.consumed', JSON.stringify(rows.slice(0, 3).map(row => ({ identity: row, row: row.row }))));
+
+  const startedOrder = [];
+  const allFourEntered = Promise.withResolvers();
+  const trigger = createSheetTrigger({
+    path,
+    readRows: async () => rows.map(row => ({ ...row })),
+    authorized: async () => true,
+    write: async (r, value) => { rows.find(item => item.row === r).result = value; },
+    pollInterval: 5,
+    run: async ({ identity }) => {
+      startedOrder.push(identity.videoId);
+      if (startedOrder.length === 4) allFourEntered.resolve();
+      await allFourEntered.promise;
+      rows.find(item => item.videoId === identity.videoId).status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const batchResult = await trigger.processBatch('preheat-0');
+  assert.equal(batchResult.companions.length, 3);
+  assert.equal(startedOrder.length, 4);
+  // Request event ('preheat-0') + new normal click ('1000000199') reserve before remaining preheat candidates ('1000000101', '1000000102')
+  assert.deepEqual(startedOrder, ['1000000100', '1000000199', '1000000101', '1000000102']);
+});
+
+test('北京时间 00:00–10:00 夜间休眠时段停止轮询与发单，10:00 到点自动恢复', async t => {
+  const t0000 = Date.parse('2026-12-09T00:00:00+08:00');
+  const t0330 = Date.parse('2026-12-09T03:30:00+08:00');
+  const t0959 = Date.parse('2026-12-09T09:59:59+08:00');
+  const t1000 = Date.parse('2026-12-09T10:00:00+08:00');
+  const t2359 = Date.parse('2026-12-09T23:59:59+08:00');
+  assert.equal(isXingtuQuietHours(t0000), true);
+  assert.equal(isXingtuQuietHours(t0330), true);
+  assert.equal(isXingtuQuietHours(t0959), true);
+  assert.equal(isXingtuQuietHours(t1000), false);
+  assert.equal(isXingtuQuietHours(t2359), false);
+  assert.equal(nextXingtuOpenTime(t0330), t1000);
+  assert.deepEqual(await wakeWorkbook('夜间测试', { now: () => t0330 }), { skipped: '夜间休眠时段（00:00–10:00）' });
+
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-quiet-hours-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'queue.json');
+  let clock = t2359;
+  let reads = 0;
+  let runs = 0;
+  const row = {
+    category: '抛光', sheetId: originalSheet, row: 2, sequence: 1, videoId: '1000999001',
+    name: '夜间测试单', publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+  };
+  const trigger = createSheetTrigger({
+    path,
+    quietHours: true,
+    now: () => clock,
+    readRows: () => { reads++; return [{ ...row }]; },
+    authorized: () => true,
+    write: (_, val) => { row.result = val; },
+    run: async () => { runs++; row.status = '已投稿'; return { status: '已投稿' }; },
+  });
+
+  // 23:59 入队，随后跨入 00:00 夜间休眠：watch 不查表，processRequest 自动推迟至 10:00
+  const [event] = trigger.watch();
+  clock = t0000;
+  const beforeReads = reads;
+  assert.deepEqual(trigger.watch(), []);
+  assert.equal(reads, beforeReads);
+  const deferred = await trigger.processRequest(event.id);
+  assert.match(deferred.status, /10:00/);
+  assert.equal(runs, 0);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).requests[0].notBefore, t1000);
+
+  // 10:00 到点后自动恢复派发并完成投稿
+  clock = t1000;
+  const [morning] = trigger.watch();
+  await trigger.processRequest(morning.id);
+  assert.equal(runs, 1);
+  assert.equal(row.result, R.submitted);
+});
+
+test('轮询自动回炉恢复遗留收到与未锁定暂停行，跳过招募已截止和已硬停行', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-auto-requeue-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'queue.json');
+  const rows = [
+    { category: '眼膜', sheetId: '2VfYKl', row: 2, sequence: 1, videoId: '1000100001', name: '遗留收到单',
+      publicationMode: '已有星图', taskId: '7710000000000000001', aiGenerated: '是', checked: true, status: '待发布', result: R.received },
+    { category: '抛光', sheetId: originalSheet, row: 3, sequence: 2, videoId: '1000100002', name: '上传暂停单',
+      publicationMode: '已有星图', taskId: '7710000000000000002', aiGenerated: '是', checked: true, status: '', result: R.uploadError },
+    { category: '软膜', sheetId: '2VfYKk', row: 4, sequence: 3, videoId: '1000100003', name: '招募截止单',
+      publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '', result: R.expired },
+    { category: '软膜', sheetId: '2VfYKk', row: 5, sequence: 4, videoId: '1000100004', name: '硬停单',
+      publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '', result: R.customerError },
+  ];
+  writeFileSync(path + '.consumed', JSON.stringify(rows.map((r, idx) => ({
+    row: r.row,
+    identity: {
+      sequence: r.sequence, videoId: r.videoId, name: r.name, category: r.category,
+      publicationMode: r.publicationMode, taskId: r.taskId, sheetId: r.sheetId,
+    },
+    ...(idx === 3 ? { halted: true } : {}),
+  }))));
+  const finished = [];
+  const trigger = createSheetTrigger({
+    path,
+    readRows: () => rows.map(r => ({ ...r })),
+    authorized: () => true,
+    write: (r, val, sid) => { rows.find(item => item.sheetId === sid && item.row === r).result = val; },
+    run: async ({ identity }) => {
+      finished.push(identity.videoId);
+      rows.find(item => item.videoId === identity.videoId).status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [first] = trigger.watch();
+  await trigger.processBatch(first.id);
+  assert.deepEqual(finished.sort(), ['1000100001', '1000100002']);
+  assert.deepEqual(trigger.watch(), []);
+});
+
+test('多品类共享十二槽位公平分流，其他品办完后空位即时借给单品跑满十二并发', { timeout: 4000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-dynamic-lend-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rows = [
+    ...Array.from({ length: 2 }, (_, i) => ({
+      category: '抛光', sheetId: originalSheet, row: i + 2, sequence: i + 1,
+      videoId: String(1000200000 + i), name: '抛光单' + i,
+      publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+    })),
+    ...Array.from({ length: 13 }, (_, i) => ({
+      category: '软膜', sheetId: '2VfYKk', row: i + 2, sequence: i + 1,
+      videoId: String(1000300000 + i), name: '软膜单' + i,
+      publicationMode: '创建星图', aiGenerated: '是', checked: true, status: '',
+    })),
+  ];
+  const entered = rows.map(() => Promise.withResolvers());
+  const releases = rows.map(() => Promise.withResolvers());
+  const active = new Set();
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'),
+    readRows: () => rows.map(r => ({ ...r })),
+    authorized: () => true,
+    pollInterval: 5,
+    write: (r, val, sid) => { rows.find(item => item.sheetId === sid && item.row === r).result = val; },
+    run: async ({ identity }) => {
+      const idx = rows.findIndex(item => item.videoId === identity.videoId);
+      active.add(idx);
+      entered[idx].resolve();
+      await releases[idx].promise;
+      active.delete(idx);
+      rows[idx].status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+  const [event] = trigger.watch();
+  const batch = trigger.processBatch(event.id);
+  try {
+    // Wave 1: 抛光仅 2 单全部准入（0,1），软膜自动分得剩余 10 个槽位（2..11），共 12 并发
+    const wave1 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    await Promise.all(wave1.map(i => entered[i].promise));
+    assert.deepEqual(active, new Set(wave1));
+    // 抛光 2 单完成后，释放出的 2 个槽位立即全部借给软膜（12,13），软膜单品达到 12 并发
+    releases[0].resolve();
+    releases[1].resolve();
+    await Promise.all([entered[12].promise, entered[13].promise]);
+    assert.deepEqual(active, new Set([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]));
+    releases[2].resolve();
+    await entered[14].promise;
+    assert.deepEqual(active, new Set([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]));
+  } finally {
+    releases.forEach(r => r.resolve());
+  }
+  const out = await batch;
+  assert.equal(out.companions.length, 14);
+  assert.ok(rows.every(r => r.result === R.submitted));
+});

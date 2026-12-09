@@ -1,0 +1,140 @@
+"""Resolve an exact RedMagic finished video, precheck header fast, or stream its original to disk."""
+import json
+import re
+import shutil
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from adapters.redmagic import RedMagicOpenAPIClient, resolve_redmagic_mp4_urls
+
+
+def normalized_name(name):
+    name = re.sub(r"^(?:抛光|软膜|眼膜|泥膜)[-‐‑–—]\s*", "", name.strip())
+    return " ".join(name.split())
+
+
+def resolve_video_metadata(video_id, expected_name, allow_eye_correction):
+    client = RedMagicOpenAPIClient()
+    page = client.get_video_page(videoIds=[int(video_id)], pageNum=1, pageSize=5)
+    matches = [row for row in page.get("list", []) if str(row.get("videoId")) == video_id]
+    if len(matches) != 1:
+        raise ValueError("红魔方按成片 ID 未返回唯一匹配")
+    name = matches[0].get("videoName")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("红魔方未返回完整成片名称")
+    if not allow_eye_correction and normalized_name(name) != normalized_name(expected_name):
+        raise ValueError("红魔方成片名称与飞书登记不一致")
+
+    media_path = client.get_video_interaction(int(video_id)).get("videoUrl", "")
+    if not isinstance(media_path, str) or not re.fullmatch(
+        r"/(?:data[12]?|vdata)/[^?#]+\.mp4", media_path, re.IGNORECASE
+    ) or any(part in (".", "..") for part in media_path.split("/")):
+        raise ValueError("红魔方未返回可识别的成片媒体路径")
+    original_path = re.sub(r"_compress_\d+_\d+(?=\.mp4$)", "", media_path, flags=re.IGNORECASE)
+    if "_compress" in original_path.lower():
+        raise ValueError("无法确认红魔方未压缩原片路径")
+    return name, original_path[:-4]
+
+
+def valid_header(status, total, head, extension):
+    if status != 200 or total < 16 or head[4:8] != b"ftyp":
+        return False
+    if extension == ".mov" and head[8:12] != b"qt  ":
+        return False
+    return True
+
+
+def verify_original(video_id, expected_name, allow_eye_correction):
+    name, stem = resolve_video_metadata(video_id, expected_name, allow_eye_correction)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    candidates = ((url, extension) for extension in (".mp4", ".mov")
+                  for url in resolve_redmagic_mp4_urls(stem + extension))
+    for url, extension in candidates:
+        try:
+            encoded = urllib.parse.quote(url, safe=":/%")
+            request = urllib.request.Request(encoded, headers={"User-Agent": "Mozilla/5.0"})
+            with opener.open(request, timeout=15) as response:
+                total = int(response.headers.get("Content-Length") or 0)
+                head = response.read(16)
+                if not valid_header(response.status, total, head, extension):
+                    continue
+                return {
+                    "videoId": video_id,
+                    "redMagicName": name,
+                    "url": encoded,
+                    "extension": extension,
+                    "bytes": total,
+                }
+        except (OSError, ValueError):
+            continue
+    raise ValueError("红魔方原片预检未通过，请核对媒体源或稍后续办")
+
+
+def stream_to_directory(opener, encoded_url, extension, expected_bytes, video_id, directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink():
+        raise ValueError("红魔方 API 桌面暂存目录不能指向其他目录")
+    request = urllib.request.Request(encoded_url, headers={"User-Agent": "Mozilla/5.0"})
+    with opener.open(request, timeout=30) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        head = response.read(16)
+        if not valid_header(response.status, total, head, extension):
+            raise ValueError("原片响应头未通过校验")
+        if expected_bytes and total != expected_bytes:
+            raise ValueError("原片文件大小已变化")
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=f"{video_id}-", suffix=".part", delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                output.write(head)
+                shutil.copyfileobj(response, output, length=1024 * 1024)
+                output.flush()
+                if output.tell() != total:
+                    raise OSError("原片下载字节数不完整")
+                finished = temporary.with_suffix(extension)
+                temporary.rename(finished)
+                return {"videoId": video_id, "path": str(finished), "bytes": total}
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+def fetch_original(video_id, expected_name, allow_eye_correction, directory):
+    name, stem = resolve_video_metadata(video_id, expected_name, allow_eye_correction)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    candidates = ((url, extension) for extension in (".mp4", ".mov")
+                  for url in resolve_redmagic_mp4_urls(stem + extension))
+    for url, extension in candidates:
+        try:
+            encoded = urllib.parse.quote(url, safe=":/%")
+            downloaded = stream_to_directory(opener, encoded, extension, 0, video_id, directory)
+            return {**downloaded, "redMagicName": name}
+        except (OSError, ValueError):
+            continue
+    raise ValueError("红魔方原片未下载成功，请核对媒体源或稍后续办")
+
+
+def download_verified_url(video_id, encoded_url, extension, expected_bytes, directory):
+    if extension not in (".mp4", ".mov") or not encoded_url.startswith(("http://", "https://")):
+        raise ValueError("红魔方预检媒体地址无效")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return stream_to_directory(opener, encoded_url, extension, int(expected_bytes), video_id, directory)
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) >= 2 and sys.argv[1] == "--verify-only":
+            video_id, expected_name, allow_eye_correction = sys.argv[2:]
+            result = verify_original(video_id, expected_name, allow_eye_correction == "1")
+        elif len(sys.argv) >= 2 and sys.argv[1] == "--download-url":
+            video_id, encoded_url, extension, expected_bytes, destination = sys.argv[2:]
+            result = download_verified_url(video_id, encoded_url, extension, expected_bytes, Path(destination))
+        else:
+            video_id, expected_name, allow_eye_correction, destination = sys.argv[1:]
+            result = fetch_original(video_id, expected_name, allow_eye_correction == "1", Path(destination))
+    except ValueError as error:
+        sys.exit(str(error))
+    except (RuntimeError, OSError):
+        sys.exit("红魔方 API 查询失败，请核对本机配置或网络后续办")
+    print(json.dumps(result, ensure_ascii=False))

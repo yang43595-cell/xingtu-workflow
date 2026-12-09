@@ -1,0 +1,589 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { accountFor } from './category.mjs';
+import { attachSpace, check, closeCompletedOrderPages, createBrowserSession, creatorDetailPath, creatorOrderSpaceFor, customerDetailPath, customerOrderSpaceFor, customerSpace, hasPath, openOrderSpace, orderPages, sourceSpace, xingtuOrigin } from './browser.mjs';
+import { createWorkflow, isLocallyCreatedTask, readOrderPageState, stages, stagesFor } from './workflow.mjs';
+import { prepareCustomerTask, publishCustomerTask, orderFromCustomer } from './customer-actions.mjs';
+import { verifyBrowserSource } from './source-browser.mjs';
+import { ensureApiSourceFile, fetchApiSource, removeApiSource, verifyApiSource } from './source-api.mjs';
+import { inspectCreatorOrder, prepareCreatorVideo, publishCreatorVideo } from './creator-post.mjs';
+import { prepareCreatorAssignment } from './.agents/skills/xingtu-assign-creator/scripts/assign.mjs';
+import { applyAsCreator } from './.agents/skills/xingtu-apply-as-creator/scripts/apply.mjs';
+import { isPublicationReviewStatus, isRejectedPublicationStatus, isTransientFeishuError } from './registration.mjs';
+
+const milestones = [...stages, '待发布', '已投稿'];
+const commitStages = ['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready', 'posted'];
+
+export function createOrderBrowserSession(attach = attachSpace, reclaim = attach === attachSpace &&
+  typeof listTaskSpaces === 'function' ? { list: listTaskSpaces, attach: attachSpace } : null,
+readState = readOrderPageState, sessionOptions) {
+  const shared = createBrowserSession(attach, async (task, name) => {
+    try {
+      await closeCompletedOrderPages(task, name, name === sourceSpace ? { completed: [], active: [] } : readState());
+    } catch (error) {
+      console.error('旧订单页面清理未完成：', error.message);
+    }
+  }, sessionOptions);
+  return {
+    ...shared,
+    ...(attach === attachSpace ? { openOrder: openOrderSpace } : {}),
+    async handOff() {
+      await shared.handOff();
+      if (!reclaim) return;
+      const spaces = (await reclaim.list()).filter(entry => /^(?:星图投稿|星图达人|星图客户|星图巡检)-/.test(entry.name ?? '') &&
+        ['agent', 'agentDelegatedToUser'].includes(entry.ownership));
+      if (!spaces.length) return;
+      const { completed, active, published } = readState();
+      const activeTasks = new Set(active.map(order => order.taskId).filter(Boolean));
+      const activeSpaces = new Set(active.flatMap(order =>
+        [order.customerSpace, order.creatorSpace, order.ephemeralCreatorSpace]).filter(Boolean));
+      for (const entry of spaces) {
+        if (activeSpaces.has(entry.name)) continue;
+        const finished = entry.name.startsWith('星图巡检-') ||
+          (entry.name.startsWith('星图客户-')
+            ? completed.some(done => done.customerSpace === entry.name) ||
+              published.some(order => order.space === entry.name && !activeTasks.has(order.taskId) &&
+                completed.some(done => done.taskId === order.taskId))
+            : completed.some(order => order.creatorSpace === entry.name || order.ephemeralCreatorSpace === entry.name));
+        if (!finished) continue;
+        try {
+          const task = await reclaim.attach(entry.name);
+          await task.finish({ keep: [] });
+        } catch (error) {
+          console.error('已完成订单空间回收未完成：', error.message);
+        }
+      }
+    },
+  };
+}
+
+function businessIds(record) {
+  return { row: record.row, title: record.taskTitle, videoId: record.identity?.videoId,
+    taskId: record.taskId, orderId: record.receipts?.['video-ready']?.orderId };
+}
+
+function appointment(record, commit, beforeCommit, freshTask = false) {
+  return { taskId: record.taskId, expectedTitle: record.taskTitle, category: record.identity.category, creator: accountFor(record.identity).creator,
+    submit: commit && !record.pending, verifyOnly: Boolean(record.pending), freshTask, beforeCommit };
+}
+
+const operations = {
+  inspect: async ({ space, record }) => inspectCreatorOrder(await space(accountFor(record.identity).space), record),
+  'source-verified': async ({ space, record, options, browser, precheckOnly }) => ({
+    receipt: options.sourceMode === 'browser' || options.sDrivePath
+      ? await browser.withTask(sourceSpace, async () => verifyBrowserSource(await space(sourceSpace), record, options))
+      : precheckOnly ? await verifyApiSource(record) : await fetchApiSource(record),
+  }),
+  'form-ready': async ({ space, record, options, useOrderSpaces }) => ({ receipt: await prepareCustomerTask(await space(customerSpace), record,
+    { discardFailedForm: options.through === '已投稿', reuseLookup: Boolean(useOrderSpaces) }) }),
+  'task-published': async ({ space, record, commit, beforeCommit, clearPendingRetry, freshForm }) => {
+    const result = await publishCustomerTask(await space(customerSpace), record, {
+      commit, beforeCommit, clearPendingRetry, freshForm,
+    });
+    return result.status === '已发布' ? { receipt: result } : { stop: result };
+  },
+  assigned: async ({ space, record, commit, beforeCommit, clearPendingRetry, freshTask }) => {
+    const customerPages = await space(customerSpace);
+    let result = await prepareCreatorAssignment(appointment(record, commit, beforeCommit, freshTask), customerPages);
+    if (record.pending?.stage === 'assigned' && result.outcome === 'unverified' && clearPendingRetry) {
+      const cleared = await clearPendingRetry('星图任务已邀约名单已回读确认尚未包含目标达人');
+      result = await prepareCreatorAssignment(appointment(cleared, true, beforeCommit, false), customerPages);
+    }
+    return result.status === '已邀约' ? { receipt: result } : { stop: result };
+  },
+  enrolled: async ({ space, record, commit, beforeCommit, clearPendingRetry }) => {
+    const creatorPages = await space(accountFor(record.identity).space);
+    let result = await applyAsCreator(appointment(record, commit, beforeCommit), creatorPages);
+    if (record.pending?.stage === 'enrolled' && clearPendingRetry &&
+        (result.outcome === 'prepared' || result.status === '预热中')) {
+      const cleared = await clearPendingRetry('达人端任务详情已回读确认尚未完成报名');
+      if (result.status === '预热中') return { stop: result };
+      result = await applyAsCreator(appointment(cleared, true, beforeCommit), creatorPages);
+    }
+    if (['applied', 'already-applied'].includes(result.outcome)) {
+      if (result.price !== 300) return { stop: { ...result, status: '报名报价待核对' } };
+      return { receipt: { ...result, status: '已报名' } };
+    }
+    return { stop: result };
+  },
+  ordered: async ({ space, record, commit, beforeCommit, clearPendingRetry }) => {
+    const result = await orderFromCustomer(await space(customerSpace), record, {
+      commit, beforeCommit, clearPendingRetry,
+      getCreatorSpace: () => space(accountFor(record.identity).space),
+    });
+    return result.status === '已下单' ? { receipt: result } : { stop: result };
+  },
+  'video-ready': async ({ space, creatorSpaceName, record, commit, beforeCommit, clearPendingRetry, saveUploadSelection, sheetCopy, caption, options, browser }) => {
+    const target = await space(accountFor(record.identity).space);
+    const result = await prepareCreatorVideo(target, record,
+      { commit, beforeCommit: value => beforeCommit(creatorSpaceName ? { ...value, postingSpace: creatorSpaceName } : value),
+        clearPendingRetry, saveUploadSelection, sheetCopy, caption, verifiedDraft: options.verifiedDraft,
+        acquireUploadSlot: browser.acquireUploadSlot });
+    if (creatorSpaceName) result.postingSpace = creatorSpaceName;
+    return result.publishEnabled ? { receipt: result } : { stop: result };
+  },
+  posted: async ({ space, openCreatorForPost, browser, context, commit, beforeCommit, saveEditor, options }) => {
+    const target = openCreatorForPost ? await openCreatorForPost(context) : await space(accountFor(context).space);
+    return publishCreatorVideo(target, context, {
+      commit, beforeCommit, saveEditor, caption: options.caption,
+      withPublish: action => browser.withCreatorPublish(accountFor(context).creator, action),
+    });
+  },
+};
+
+async function measure(options, stage, run) {
+  options.onStage?.(stage);
+  const started = performance.now();
+  try {
+    return await run();
+  } finally {
+    options.onTiming?.(stage, Math.round(performance.now() - started));
+  }
+}
+
+function invokeWorkflow(workflow, command, payload) {
+  return workflow.isAsync && typeof workflow.executeAsync === 'function'
+    ? workflow.executeAsync(command, payload)
+    : workflow.execute(command, payload);
+}
+
+async function postFromReady(workflow, row, identity, options, allow, space, actions, openCreatorForPost, browser) {
+  const target = { row, identity };
+  let context = await invokeWorkflow(workflow, 'publish-prepare', target);
+  if (!context.receipt) {
+    const commit = allow.has('posted') && !context.pending;
+    const beforeCommit = async receipt => {
+      check(commit && context.next === 'publish-begin', '本轮尚未授权发送抖音作品');
+      context = await invokeWorkflow(workflow, 'publish-begin', { ...target, receipt });
+      return context;
+    };
+    const saveEditor = async editor => {
+      context = await invokeWorkflow(workflow, 'publish-editor', { ...target, receipt: editor });
+    };
+    const result = await measure(options, 'posted', () =>
+      actions.posted({ space, openCreatorForPost, browser, context, commit, beforeCommit, saveEditor, options }));
+    if (!result.platformStatus) return { ...context, ...result, next: 'posted' };
+    context = await invokeWorkflow(workflow, 'publish-record', { ...target, receipt: result });
+  }
+  if (context.next === 'publish-writeback') {
+    context = await measure(options, 'publish-writeback', () => invokeWorkflow(workflow, 'publish-writeback', target));
+  }
+  const rejected = isRejectedPublicationStatus(context.tableStatus);
+  return { ...context, status: rejected ? context.tableStatus : '已投稿',
+    platformStatus: rejected ? '平台审核拒绝' : context.receipt.platformStatus };
+}
+
+async function settleOrderTask(task, destroy) {
+  if (!task) return;
+  if (destroy && typeof task.finish === 'function') await task.finish({ keep: [] });
+  else if (typeof task.handOff === 'function') await task.handOff();
+}
+
+function claimOrder(directory, identity) {
+  const lockDirectory = join(directory, 'order-locks');
+  mkdirSync(lockDirectory, { recursive: true, mode: 0o700 });
+  const key = createHash('sha256').update(JSON.stringify([identity.sheetId, String(identity.videoId)])).digest('hex');
+  const db = new DatabaseSync(join(lockDirectory, key + '.sqlite'), { timeout: 0 });
+  try {
+    db.exec('BEGIN IMMEDIATE');
+  } catch (error) {
+    db.close();
+    if (error.errcode === 5) return null;
+    throw error;
+  }
+  // Keep the file stable so all processes contend for the same OS lock.
+  return () => db.close();
+}
+
+export async function runFromSheet(options = {}, { workflow = createWorkflow({ sheetId: options.sheetId }), actions = operations,
+  attach = attachSpace, session, openOrder, openPosting, ensureSourceFile = ensureApiSourceFile, removeSource = removeApiSource } = {}) {
+  const { row, identity, through = '待发布', allow: requested = [] } = options;
+  check(milestones.includes(through), '请指定可识别的工作流终点');
+  check(Array.isArray(requested) && requested.every(stage => commitStages.includes(stage)), '请指定本轮实际授权提交的步骤');
+  const allow = new Set(requested);
+  const browser = session ?? (attach === attachSpace ? createOrderBrowserSession(attach) : createBrowserSession(attach));
+  const useOrderSpaces = Boolean(openOrder || openPosting || session?.openOrder || (!session && attach === attachSpace));
+  const openEphemeral = openOrder ?? openPosting ?? session?.openOrder ?? openOrderSpace;
+  const spaces = new Map();
+  let customerName = customerSpace;
+  let creatorAnchor;
+  let creatorName;
+  let customerTask;
+  let customerOpening;
+  let creatorTask;
+  let creatorOpening;
+  let customerWorkDone = false;
+
+  function ensureCustomerPages() {
+    if (!customerOpening) {
+      customerOpening = Promise.resolve().then(() => openEphemeral(customerName, customerSpace, { create: true })).then(task => {
+        customerTask = task;
+        return orderPages(task, options.onPageAction);
+      }).catch(error => {
+        customerOpening = undefined;
+        spaces.delete(customerSpace);
+        throw error;
+      });
+      spaces.set(customerSpace, customerOpening);
+    }
+    return customerOpening;
+  }
+
+  function ensureCreatorPages(name = creatorName, parent = creatorAnchor, create = true) {
+    if (!creatorOpening) {
+      creatorName = name;
+      creatorAnchor = parent;
+      creatorOpening = Promise.resolve().then(() => openEphemeral(name, parent, { create })).then(task => {
+        creatorTask = task;
+        return orderPages(task, options.onPageAction);
+      }).catch(error => {
+        creatorOpening = undefined;
+        spaces.delete(parent);
+        throw error;
+      });
+      spaces.set(parent, creatorOpening);
+    }
+    return creatorOpening;
+  }
+
+  async function space(name) {
+    if (useOrderSpaces && name === customerSpace) return ensureCustomerPages();
+    if (useOrderSpaces && creatorAnchor && name === creatorAnchor) return ensureCreatorPages();
+    if (!spaces.has(name)) spaces.set(name, browser.space(name).then(task => orderPages(task, options.onPageAction)));
+    return spaces.get(name);
+  }
+
+  async function openCreatorForPost(context) {
+    const parent = accountFor(context).space;
+    if (!useOrderSpaces) return space(parent);
+    if (context.postingSpace) {
+      return ensureCreatorPages(context.postingSpace, parent);
+    }
+    if (!spaces.has(parent)) spaces.set(parent, browser.space(parent).then(task => orderPages(task, options.onPageAction)));
+    return spaces.get(parent);
+  }
+
+  async function closePages(name, keep = [], matches) {
+    if (!spaces.has(name)) return;
+    try {
+      const closed = await (await spaces.get(name)).closeOwned(keep, matches);
+      if (closed > 0) options.onPagesReleased?.(name === customerSpace ? customerName : name, closed);
+    } catch (error) {
+      console.error('本单页面清理未完成：', error.message);
+    }
+  }
+
+  const wholeOrder = through === '待发布' || through === '已投稿';
+  let failure;
+  let releaseOrder;
+  let posted = false;
+  let sourceReceipt;
+  let backgroundDownload;
+  let unpersistedDownload;
+  let releaseForPreheat = false;
+  let releaseCustomer;
+  const clearPostedSource = () => {
+    try {
+      removeSource(sourceReceipt);
+    } catch (error) {
+      console.warn('本单 API 原片清理未完成：', error.message);
+    }
+  };
+  const startBackgroundDownload = currentRecord => {
+    if (backgroundDownload || !wholeOrder || !sourceReceipt?.apiMedia || sourceReceipt?.apiFile) return;
+    backgroundDownload = Promise.resolve().then(() => measure(options, 'source-download', () =>
+      ensureSourceFile(sourceReceipt, currentRecord))).then(upgraded => {
+      unpersistedDownload = upgraded;
+      return upgraded;
+    });
+    // Prevent unhandled rejection if an earlier stage throws before video-ready awaits it.
+    backgroundDownload.catch(() => {});
+  };
+  const publish = async (recordRow, recordIdentity) => {
+    options.onStage?.('posted');
+    let result;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        result = await postFromReady(workflow, recordRow, recordIdentity, options, allow, space, actions, openCreatorForPost, browser);
+      } catch (error) {
+        if (attempt || !options.canRetryPublication ||
+            /control of this task space is with the user|正由用户控制/i.test(error.message) ||
+            !(isTransientFeishuError(error) || /timed out|超时|EGO_PAGE_(?:UNRESPONSIVE|EVALUATION_TIMED_OUT)/i.test(error.message)) ||
+            !await options.canRetryPublication()) throw error;
+        // The next pass re-reads the checkpoint. A pending submission permits only verification.
+        continue;
+      }
+      if (attempt || result.status !== '待核实' || !result.pending || !await options.canRetryPublication?.()) break;
+    }
+    posted = result.status === '已投稿' || isRejectedPublicationStatus(result.status);
+    return result;
+  };
+  try {
+    let targetIdentity = identity;
+    if (workflow.directory) {
+      if (!targetIdentity) {
+        const planned = await invokeWorkflow(workflow, 'status', { row });
+        targetIdentity = planned.identity;
+        if (!targetIdentity) return planned;
+      }
+      releaseOrder = claimOrder(workflow.directory, targetIdentity);
+      if (!releaseOrder) return { status: '同一原单正在办理', busyOrder: true };
+    }
+    let record = await measure(options, 'start', () => invokeWorkflow(workflow, 'start', { row, identity: targetIdentity }));
+    const baseRecord = record.completed ?? record;
+    const activeIdentity = record.identity ?? record.completed?.identity ?? identity;
+    if (useOrderSpaces) {
+      customerName = customerOrderSpaceFor(baseRecord);
+      if (activeIdentity) {
+        creatorAnchor = accountFor(activeIdentity).space;
+        creatorName = creatorOrderSpaceFor(baseRecord);
+      }
+    }
+    const savedReceipts = record.receipts ?? record.completed?.receipts;
+    sourceReceipt = savedReceipts?.['source-verified'];
+    if (record.status === 'already-marked' && through === '已投稿') {
+      if (isRejectedPublicationStatus(record.tableStatus)) return { ...record, status: record.tableStatus, platformStatus: '平台审核拒绝' };
+      if (isPublicationReviewStatus(record.tableStatus)) return { ...record, status: '已有投稿记录', platformStatus: record.tableStatus };
+      if (!record.completed) return record.tableStatus === '已投稿' ? { ...record, status: '已有投稿记录' } : record;
+      return await publish(record.row, record.completed?.identity ?? identity);
+    }
+    if (record.status) return record;
+    const route = stagesFor(record);
+    const end = [...route, '待发布', '已投稿'].indexOf(through);
+    if (end < 0) return { ...businessIds(record), status: '当前发布形式跳过此步骤', next: record.next };
+    const lookupTask = (record.taskId ?? record.identity.taskId)?.trim();
+    const freshSharedTask = Boolean(
+      lookupTask && !record.identity?.orderId && !record.tableStatus && !record.pending &&
+      !record.receipts?.assigned && !record.receipts?.enrolled && !record.receipts?.ordered &&
+      isLocallyCreatedTask(lookupTask, workflow.directory)
+    );
+    if (wholeOrder && actions.inspect && lookupTask && !freshSharedTask && !record.verifiedOrder && !record.receipts?.ordered &&
+        record.pending?.stage !== 'video-ready') {
+      const observed = await measure(options, 'inspect', () => actions.inspect({ space, record }));
+      await closePages(accountFor(record.identity).space, [], tab =>
+        hasPath(tab.url, xingtuOrigin, creatorDetailPath + lookupTask));
+      if (observed?.ambiguousPost) return { ...businessIds(record), status: '平台已有作品，待核对是否对应本单' };
+      if (observed?.post && through !== '已投稿') return { ...businessIds(record), status: '平台已有同单投稿' };
+      if (observed) {
+        record = await invokeWorkflow(workflow, 'reconcile-order', { row: record.row, identity: record.identity, receipt: observed });
+        if (observed.post) return await publish(record.row, record.identity);
+      } else if (record.identity.orderId || record.tableStatus === '待发布') {
+        return { ...businessIds(record), status: '已有订单，待核对达人端回执' };
+      }
+    }
+    if (wholeOrder && actions.inspect && through === '已投稿' && allow.has('posted') && !['是', '否'].includes(record.aiGenerated)) {
+      return { ...businessIds(record), status: '待填写是否含AI生成' };
+    }
+    const usePrecheckPipeline = Boolean(wholeOrder && !options.sourceMode && !options.sDrivePath);
+    if (wholeOrder && actions.inspect && !record.receipts?.['source-verified']) {
+      const source = await measure(options, 'source-verified', () =>
+        actions['source-verified']({ space, record, options, browser, precheckOnly: usePrecheckPipeline }));
+      if (!source.receipt) return { ...businessIds(record), ...source.stop, next: 'source-verified' };
+      try {
+        record = await invokeWorkflow(workflow, 'record', { row: record.row, identity: record.identity, stage: 'source-verified', receipt: source.receipt });
+      } catch (error) {
+        try { removeSource(source.receipt); } catch {}
+        throw error;
+      }
+      sourceReceipt = record.receipts?.['source-verified'] ?? source.receipt;
+      if (identity && identity.videoId === record.identity.videoId && identity.sheetId === record.identity.sheetId) identity.name = record.identity.name;
+      await closePages(sourceSpace);
+    }
+    if (record.verifiedOrder || record.receipts?.enrolled || record.receipts?.ordered) {
+      startBackgroundDownload(record);
+    }
+    let freshForm = false;
+    let freshTask = false;
+    while (record.next !== 'writeback' && route.indexOf(record.next) <= end) {
+      const stage = record.next;
+      const missingLocalApiVideo = Boolean(sourceReceipt?.apiFile?.path && !existsSync(sourceReceipt.apiFile.path));
+      if (stage === 'video-ready' && (sourceReceipt?.apiMedia && !sourceReceipt?.apiFile || missingLocalApiVideo)) {
+        if (missingLocalApiVideo) {
+          backgroundDownload = Promise.resolve().then(() => measure(options, 'source-download', () =>
+            ensureSourceFile({ ...sourceReceipt, apiFile: undefined }, record))).then(upgraded => {
+            unpersistedDownload = upgraded;
+            return upgraded;
+          });
+        } else {
+          startBackgroundDownload(record);
+        }
+        const downloaded = await backgroundDownload;
+        record = await invokeWorkflow(workflow, 'refresh-source', {
+          row: record.row, identity: record.identity, receipt: downloaded,
+        });
+        unpersistedDownload = undefined;
+        sourceReceipt = record.receipts['source-verified'];
+      }
+      if (!releaseCustomer && ['form-ready', 'task-published', 'assigned', 'ordered'].includes(stage)) {
+        releaseCustomer = await browser.acquireCustomerSlot();
+      }
+      const target = { row: record.row, identity: record.identity };
+      let beganCommit = false;
+      let commit = allow.has(stage) && !record.pending;
+      const clearPendingRetry = allow.has(stage) ? async evidenceText => {
+        check(record.pending?.stage === stage, '仅可清理当前步骤待核实标记');
+        record = await invokeWorkflow(workflow, 'retry', {
+          ...target, stage, receipt: { status: '未提交', evidence: evidenceText },
+        });
+        commit = true;
+        return record;
+      } : undefined;
+      const beforeCommit = async receipt => {
+        check(commit, `本轮尚未授权提交「${stage}」`);
+        beganCommit = true;
+        record = await invokeWorkflow(workflow, 'begin', { ...target, stage, receipt });
+        return record;
+      };
+      const saveUploadSelection = receipt => invokeWorkflow(workflow, 'upload-selected', { ...target, stage, receipt });
+      const customerStep = wholeOrder && ['assigned', 'ordered'].includes(stage);
+      const runStage = async () => {
+        const choice = stage === 'video-ready' ? await invokeWorkflow(workflow, 'video-title', target) : undefined;
+        const caption = choice?.source === 'specified' ? undefined : options.caption;
+        const withWrite = action => {
+          const queuedAt = performance.now();
+          return browser.withTask(record.taskId, () => {
+            options.onTiming?.(stage + '-write-wait', Math.round(performance.now() - queuedAt));
+            return action();
+          });
+        };
+        const executeStage = () => actions[stage]({
+          space, creatorSpaceName: useOrderSpaces ? creatorName : undefined, useOrderSpaces,
+          record, commit, beforeCommit, clearPendingRetry, saveUploadSelection,
+          sheetCopy: choice?.title, caption, options, browser, freshForm, freshTask,
+        });
+        const outcome = ['assigned', 'ordered'].includes(stage) ? await withWrite(executeStage) : await executeStage();
+        if (outcome.receipt) {
+          if (stage === 'form-ready') outcome.receipt = { ...outcome.receipt, customerSpace: customerName };
+          try {
+            record = await invokeWorkflow(workflow, 'record', { ...target, stage, receipt: outcome.receipt });
+          } catch (error) {
+            if (stage === 'task-published' || stage === 'form-ready' && options.through === '已投稿') {
+              await closePages(customerSpace, outcome.receipt.restoredDraft ? [outcome.receipt.page] : []);
+            }
+            if (stage === 'source-verified') {
+              try { removeSource(outcome.receipt); } catch {}
+            }
+            throw error;
+          }
+          if (stage === 'source-verified') {
+            sourceReceipt = record.receipts?.['source-verified'] ?? outcome.receipt;
+            if (identity && identity.videoId === record.identity.videoId && identity.sheetId === record.identity.sheetId) identity.name = record.identity.name;
+          }
+          if (stage === 'enrolled') startBackgroundDownload(record);
+          if (stage === 'ordered') customerWorkDone = true;
+          if (customerStep && !(stage === 'ordered' && useOrderSpaces && typeof customerTask?.finish === 'function')) {
+            await closePages(customerSpace);
+          }
+        }
+        return outcome;
+      };
+      let result;
+      try {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            result = await measure(options, stage, runStage);
+            break;
+          } catch (error) {
+            const formStep = stage === 'form-ready' || stage === 'task-published';
+            if (attempt || !formStep || beganCommit || error.code !== 'XINGTU_FORM_VALIDATION') throw error;
+            console.warn(`飞书第 ${target.row} 行表单回读不符，按原单重试一次：${error.message}`);
+          }
+        }
+      } catch (error) {
+        if (customerStep && commit && !beganCommit && record.taskId) {
+          await closePages(customerSpace, [], tab => hasPath(tab.url, xingtuOrigin, customerDetailPath + record.taskId));
+        }
+        throw error;
+      }
+      if (!result.receipt) {
+        releaseForPreheat = stage === 'enrolled' && result.stop?.status === '预热中' && !record.pending;
+        return { ...businessIds(record), ...result.stop, next: stage };
+      }
+      if (stage === 'source-verified') await closePages(sourceSpace);
+      if (stage === 'form-ready') {
+        freshForm = result.receipt.status === 'prepared' && !result.receipt.restoredDraft;
+        await closePages(customerSpace, [result.receipt.page, result.receipt.lookupPage].filter(Boolean));
+      }
+      if (stage === 'task-published') {
+        freshTask = freshForm && commit;
+        freshForm = false;
+      }
+      if (stage === 'assigned') freshTask = false;
+      if (stage === 'task-published' || ['assigned', 'ordered'].includes(stage) && !customerStep) await closePages(customerSpace);
+      if (releaseCustomer && !['form-ready', 'task-published'].includes(stage)) {
+        releaseCustomer();
+        releaseCustomer = undefined;
+      }
+      if (stage === 'ordered' && wholeOrder && useOrderSpaces && customerTask) {
+        const finishedCustomer = customerTask;
+        customerTask = undefined;
+        customerOpening = undefined;
+        spaces.delete(customerSpace);
+        await settleOrderTask(finishedCustomer, true).catch(error =>
+          console.error('本单客户临时空间回收未完成：', error.message));
+      }
+      if (stage === through) return { ...businessIds(record), status: '已核对', stage, next: record.next, receipt: result.receipt };
+    }
+    if (end < route.length) return { ...businessIds(record), status: '已到指定步骤', next: record.next };
+    const ready = await measure(options, 'writeback', () => invokeWorkflow(workflow, 'writeback', { row: record.row, identity: record.identity }));
+    if (through === '已投稿') return await publish(ready.row, ready.identity);
+    return { ...businessIds(ready), status: '待发布', next: 'posted' };
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    const destroyCustomer = Boolean((customerWorkDone || posted || releaseForPreheat) && typeof customerTask?.finish === 'function');
+    const destroyCreator = Boolean((posted || releaseForPreheat) && typeof creatorTask?.finish === 'function');
+    try {
+      if (backgroundDownload && failure) {
+        await backgroundDownload.catch(() => {});
+      }
+      if (unpersistedDownload) {
+        try { removeSource(unpersistedDownload); } catch {}
+      }
+      if (posted) clearPostedSource();
+      if (posted || releaseForPreheat) {
+        await Promise.all([...spaces.keys()]
+          .filter(name => !(name === customerSpace && destroyCustomer) && !(name === creatorAnchor && destroyCreator))
+          .map(name => closePages(name)));
+      } else if (wholeOrder) {
+        await Promise.all([...spaces.values()].map(async opening => {
+          try {
+            await (await opening).closeTransient();
+          } catch (error) {
+            console.error('本单临时页面清理未完成：', error.message);
+          }
+        }));
+      }
+    } catch (error) {
+      if (!failure) throw error;
+    } finally {
+      releaseCustomer?.();
+      if (customerTask) {
+        try {
+          await settleOrderTask(customerTask, customerWorkDone || posted || releaseForPreheat);
+        } catch (error) {
+          console.error('本单客户临时空间收尾未完成：', error.message);
+        }
+      }
+      if (creatorTask) {
+        try {
+          await settleOrderTask(creatorTask, posted || releaseForPreheat);
+        } catch (error) {
+          console.error('本单达人临时空间收尾未完成：', error.message);
+        }
+      }
+      if (!session) {
+        try {
+          await browser.handOff();
+        } catch (error) {
+          if (!failure) throw error;
+        } finally {
+          releaseOrder?.();
+        }
+      } else releaseOrder?.();
+    }
+  }
+}

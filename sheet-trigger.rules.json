@@ -1,0 +1,124 @@
+{
+  "sources": {
+    "xingtu-sheet": {
+      "name": "飞书星图登记表"
+    }
+  },
+  "agents": {
+    "xingtu-sheet-watch": {
+      "name": "检查星图登记表勾选",
+      "worker": "{worker}",
+      "use": "command",
+      "command": [
+        "node",
+        "{cwd}/sheet-trigger.mjs"
+      ],
+      "timeout": 2
+    },
+    "xingtu-sheet-browser": {
+      "name": "星图登记表后台浏览器",
+      "worker": "{worker}",
+      "use": "command",
+      "command": [
+        "node",
+        "{cwd}/supervise-sheet.mjs",
+        "run"
+      ],
+      "timeout": 25
+    },
+    "xingtu-sheet-review": {
+      "name": "星图脚本异常核对",
+      "worker": "{worker}",
+      "use": "codex",
+      "model": "gpt-6.1-terra",
+      "effort": "low",
+      "timeout": 5,
+      "access": "read"
+    }
+  },
+  "rules": [
+    {
+      "name": "检查飞书星图触发",
+      "when": {
+        "cron": "* 10-23 * * *"
+      },
+      "to": "xingtu-sheet-watch",
+      "cwd": "{runtime}",
+      "prompt": "检查受保护的启动星图列是否有新勾选。",
+      "emits": {
+        "source": "xingtu-sheet",
+        "types": [
+          "order.requested",
+          "order.needs-review"
+        ]
+      },
+      "group": "读取星图登记表触发",
+      "channels": [
+        "desktop"
+      ],
+      "tell": "never"
+    },
+    {
+      "name": "响应飞书星图文件编辑",
+      "when": {
+        "source": "xingtu-sheet",
+        "types": [
+          "queue.refresh"
+        ]
+      },
+      "to": "xingtu-sheet-watch",
+      "cwd": "{runtime}",
+      "prompt": "收到登记表编辑推送或上一条处理完成后，检查受保护的启动星图列。",
+      "emits": {
+        "source": "xingtu-sheet",
+        "types": [
+          "order.requested",
+          "order.needs-review"
+        ]
+      },
+      "group": "读取星图登记表触发",
+      "channels": [
+        "desktop"
+      ],
+      "tell": "never"
+    },
+    {
+      "name": "执行飞书星图触发",
+      "when": {
+        "source": "xingtu-sheet",
+        "types": [
+          "order.requested"
+        ]
+      },
+      "to": "xingtu-sheet-browser",
+      "cwd": "{runtime}",
+      "prompt": "运行固定浏览器脚本并回写同一条飞书登记行。",
+      "emits": {
+        "source": "xingtu-sheet",
+        "types": [
+          "order.needs-review"
+        ]
+      },
+      "channels": [
+        "desktop"
+      ],
+      "tell": "never"
+    },
+    {
+      "name": "核对星图脚本异常",
+      "when": {
+        "source": "xingtu-sheet",
+        "types": [
+          "order.needs-review"
+        ]
+      },
+      "to": "xingtu-sheet-review",
+      "cwd": "{runtime}",
+      "prompt": "以事件 detail 的子表 ID、行号、成片 ID、步骤、提交状态和错误为起点。信息足够时直接报告具体卡点和安全续办条件。确需复核时，优先用本项目本机命令 XINGTU_SHEET_ID=子表ID node workflow.mjs status 行号，投稿阶段用 publish-status，并核对成片 ID。事件仅有行号或信息不足时，先用本机脚本按成片 ID 唯一定位子表；无法唯一定位就报告待核对。只读核查，沿用现有回执，不重放勾选或提交。",
+      "channels": [
+        "desktop"
+      ],
+      "tell": "always"
+    }
+  ]
+}

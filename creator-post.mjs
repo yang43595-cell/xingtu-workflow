@@ -1,0 +1,681 @@
+import { statSync } from 'node:fs';
+import { setTimeout as pause } from 'node:timers/promises';
+import { accountFor, categoryOf } from './category.mjs';
+import { button, check, exactText, managedPage, openCreatorTask, readCreatorTask, recoverTabs, snapshot, submissionUrl, visible } from './browser.mjs';
+import { draftMatchesSource } from './draft-media.mjs';
+import { captionFor, matchesCaption, matchesEditorTask, prepareVerifiedEditor, readEditor, verifyEditorContext } from './.agents/skills/xingtu-prepare-video/scripts/editor.mjs';
+import { resolveVideo } from './.agents/skills/xingtu-prepare-video/scripts/source.mjs';
+import { resolveApiSource } from './source-api.mjs';
+
+const douyinOrigin = 'https://creator.douyin.com';
+const uploadPath = '/creator-micro/content/upload';
+const editorPath = '/creator-micro/content/post/video';
+const uploadInput = 'input[type="file"]';
+const draftPrompt = '继续编辑';
+const publishButton = button('发布');
+
+function pageOrder(url, path) {
+  const target = URL.parse(url);
+  if (!target || target.origin !== douyinOrigin || target.pathname !== path) return null;
+  const id = target.searchParams.get('order_id');
+  return /^\d+$/.test(id ?? '') ? id : null;
+}
+
+function previewReady() {
+  const video = document.querySelector('video');
+  return video && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0;
+}
+
+async function openVideoPreview(page) {
+  const open = () => page.click(exactText('预览视频'), { label: '打开本单视频预览' });
+  try {
+    await open();
+  } catch (error) {
+    if (!/(?:dialog|overlay) intercepts pointer events/i.test(error.message)) throw error;
+    if (await page.evaluate(previewReady)) return;
+    const closed = await page.evaluate(() => {
+      const dialogs = [...document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]')]
+        .filter(dialog => dialog.getClientRects().length && getComputedStyle(dialog).visibility === 'visible');
+      if (dialogs.length !== 1) return false;
+      const [dialog] = dialogs;
+      if (dialog.querySelector('video') || /扫码|验证码|安全验证|权限请求/.test(dialog.innerText)) return false;
+      const buttons = [...dialog.querySelectorAll('button, [role="button"]')].filter(button =>
+        button.getClientRects().length && getComputedStyle(button).visibility === 'visible' &&
+        !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+        /^(?:关闭|Close)$/i.test((button.getAttribute('aria-label') || button.title || button.textContent).trim()));
+      if (buttons.length !== 1) return false;
+      buttons[0].click();
+      return true;
+    });
+    if (!closed) throw error;
+    await open();
+  }
+}
+
+function uploadState(previewOnly) {
+  const lines = (document.body?.innerText ?? '').split('\n').map(line => line.trim());
+  if (lines.some(line => /^上传失败[，,]\s*重新上传$/.test(line))) return 'failed';
+  if (lines.some(line => /^(?:视频)?上传中|^正在上传/.test(line))) return false;
+  const video = document.querySelector('video');
+  if (previewOnly) return Boolean(video && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0);
+  if (lines.some(line => /^(?:视频)?(?:上传完成|上传成功|转码中)[！!。… .]*$/.test(line))) return true;
+  return Boolean(video && /^https?:/.test(video.currentSrc) && video.readyState >= 1);
+}
+
+const uploadFailureEvidence = '同单抖音页面明确显示「上传失败，重新上传」';
+
+export async function waitForPreview(page, timeout, interval = 1500, ready = previewReady, argument) {
+  const deadline = Date.now() + timeout;
+  do {
+    try {
+      const state = await page.evaluate(ready, argument);
+      if (state === 'failed') throw Object.assign(new Error(uploadFailureEvidence), { code: 'XINGTU_UPLOAD_FAILED' });
+      if (state === true) return true;
+    } catch (error) {
+      if (!/EGO_PAGE_(?:UNRESPONSIVE|EVALUATION_TIMED_OUT)/.test(String(error))) throw error;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await pause(Math.min(interval, remaining));
+  } while (true);
+}
+
+function publishEnabled() {
+  const controls = [...document.querySelectorAll('button')].filter(item => item.innerText.trim() === '发布' && item.getClientRects().length > 0);
+  return controls.length === 1 && !controls[0].disabled && controls[0].getAttribute('aria-disabled') !== 'true';
+}
+
+export async function openUpload(task, detail, taskId, taskTitle, creator, {
+  timeout = 30000, interval = 250, expectedOrder,
+} = {}) {
+  const uploadButton = button('立即投稿');
+  let contents = await snapshot(detail);
+  if (!contents.includes('立即投稿')) {
+    // The same creator tab can still show its pre-order state.
+    await readCreatorTask(detail, taskId, taskTitle, creator);
+    await detail.reload();
+    await readCreatorTask(detail, taskId, taskTitle, creator);
+    contents = await snapshot(detail);
+  }
+  if (contents.includes('您是否已完成视频上传')) {
+    const hasUploadPrompt = await detail.evaluate(() => {
+      const prompts = [...document.querySelectorAll('[role="dialog"]')].filter(dialog =>
+        dialog.getClientRects().length && dialog.innerText.includes('您是否已完成视频上传'));
+      return prompts.length === 1;
+    });
+    check(hasUploadPrompt, '未能唯一确认原任务的上传状态提示');
+    await detail.click(button('Close'), { label: '关闭原任务上传状态提示' });
+  }
+  await detail.waitForSelector(uploadButton, visible);
+  const acknowledgement = button('我知道了');
+  const opened = new Map();
+  const capturePopups = result => {
+    for (const popup of result?.popups ?? []) {
+      if (!opened.has(popup.label)) opened.set(popup.label, task.page(popup.label));
+    }
+  };
+  const recoverPopup = await task.watchUploadPopup?.(detail);
+  let nextPopupCheck = Date.now() + 1000;
+  const deadline = Date.now() + timeout;
+  void detail.waitForEvent('popup', { timeout })
+    .then(popup => { opened.set(popup.label, popup); }, () => {});
+  capturePopups(await detail.click(uploadButton, { label: '打开该单抖音投稿' }));
+  let acknowledged = false;
+  do {
+    if (!opened.size && recoverPopup && Date.now() >= nextPopupCheck) {
+      const popup = await recoverPopup();
+      if (popup) opened.set(popup.label, popup);
+      nextPopupCheck = Date.now() + 1500;
+    }
+    const candidates = new Map(opened);
+    candidates.set(detail.label, detail);
+    const uploads = (await Promise.all([...candidates.values()].map(async page => {
+      const url = await page.url();
+      return { page, orderId: pageOrder(url, uploadPath) ?? pageOrder(url, editorPath) };
+    }))).filter(item => item.orderId);
+    check(uploads.length < 2, '星图返回多个新投稿窗口，请核对本单');
+    const [upload] = uploads;
+    if (upload) {
+      check(!expectedOrder || expectedOrder === upload.orderId, '星图新打开的抖音订单与登记表不一致');
+      if (upload.page !== detail) task.trackPopup?.(upload.page);
+      return upload;
+    }
+    if (!acknowledged && await detail.evaluate(() => [...document.querySelectorAll('button, [role="button"]')]
+      .some(control => control.getClientRects().length && control.innerText.trim() === '我知道了'))) {
+      capturePopups(await detail.click(acknowledgement, { label: '确认上传声明提示' }));
+      acknowledged = true;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise(resolve => setTimeout(resolve, Math.min(interval, remaining)));
+  } while (true);
+  throw new Error('星图没有返回新的抖音投稿窗口，请在原任务核实投稿入口');
+}
+
+async function findEditor(task, orderId, savedPage) {
+  const isSavedDraft = tab => {
+    const url = URL.parse(tab.url);
+    return savedPage && tab.label === savedPage && url?.origin === douyinOrigin &&
+      url.pathname === editorPath && !url.searchParams.has('order_id') && url.searchParams.get('enter_from') === 'draft';
+  };
+  const tabs = await recoverTabs(task, tab => pageOrder(tab.url, editorPath) === orderId || isSavedDraft(tab));
+  const bound = tabs.filter(tab => pageOrder(tab.url, editorPath) === orderId);
+  check(bound.length < 2, '存在多个同单抖音编辑页，请核对保留哪一个');
+  const tab = bound[0] ?? tabs.find(isSavedDraft);
+  return tab ? managedPage(task, tab) : null;
+}
+
+export async function prepareCreatorVideo(task, record, { commit, beforeCommit, clearPendingRetry, saveUploadSelection, sheetCopy, caption, verifiedDraft, acquireUploadSlot },
+  { resolveSource = resolveVideo, prepareEditor = prepareVerifiedEditor,
+    awaitPreview = (page, timeout) => waitForPreview(page, timeout, 1500, uploadState, true),
+    awaitUpload = (page, timeout) => waitForPreview(page, timeout, 1500, uploadState, false) } = {}) {
+  const { taskId } = record;
+  const sourceReceipt = record.receipts['source-verified'];
+  const { videoId, copiedPath, sDrivePath } = sourceReceipt;
+  const { path: sourcePath, bytes } = sourceReceipt.apiFile
+    ? resolveApiSource(sourceReceipt) : resolveSource(videoId, copiedPath ?? sDrivePath);
+  const source = { path: sourcePath, bytes, modifiedAt: statSync(sourcePath).mtimeMs };
+  const { taskTitle } = record;
+  let { pending } = record;
+  const { creator } = accountFor(record.identity);
+  const confirmed = verifiedDraft?.taskId === taskId && verifiedDraft.videoId === videoId ? verifiedDraft : null;
+  let orderId = pending?.attempt?.orderId ?? record.verifiedOrder?.orderId ?? record.identity.orderId ?? confirmed?.orderId;
+  let attempt = pending?.attempt;
+  let page = orderId ? await findEditor(task, orderId, attempt?.page ?? confirmed?.page) : null;
+  if (!page && orderId) {
+    const matches = tab => pageOrder(tab.url, uploadPath) === orderId && (pending
+      ? Boolean(attempt?.page) && tab.label === attempt.page : tab.openedBy === 'agent' && Boolean(tab.label));
+    const uploads = task.peekTabs ? await task.peekTabs(matches) : (await task.tabs()).filter(matches);
+    check(uploads.length < 2, '存在多个同单抖音上传页，请核对保留哪一个');
+    const [tab] = uploads;
+    if (tab) {
+      const candidate = await managedPage(task, tab);
+      if (pending || matchesEditorTask(await snapshot(candidate), taskTitle, creator)) {
+        const [bound] = await recoverTabs(task, current => current.label === tab.label && matches(current));
+        if (bound) page = candidate;
+      }
+    }
+  }
+  if (!page && pending) {
+    if (!clearPendingRetry) return { status: '待核实', stage: 'video-ready', orderId };
+    const detail = await openCreatorTask(task, taskId, taskTitle, creator);
+    const works = await observeCreatorWorks(detail, 4000);
+    const alreadySubmitted = (works ?? []).some(work =>
+      (postStatus.test(work.status ?? '') || work.status === rejectedStatus) &&
+      (!orderId || !work.orderIds?.length || work.orderIds.includes(orderId)));
+    if (alreadySubmitted) {
+      return { status: '待核实', stage: 'video-ready', orderId, reason: '星图作品列表已有记录，请核对是否对应本单' };
+    }
+    await clearPendingRetry('原抖音上传标签页已不存在且星图确认尚无已提交作品，重新打开同单投稿窗口');
+    pending = null;
+    attempt = undefined;
+    commit = true;
+    const opened = await openUpload(task, detail, taskId, taskTitle, creator, { expectedOrder: orderId });
+    ({ page, orderId } = opened);
+    if (page.targetId && page.targetId !== detail.targetId) {
+      await task.closeOwned?.([page.label], tab => tab.targetId === detail.targetId);
+    }
+  }
+  if (!page) {
+    const detail = await openCreatorTask(task, taskId, taskTitle, creator);
+    const opened = await openUpload(task, detail, taskId, taskTitle, creator, { expectedOrder: orderId });
+    ({ page, orderId } = opened);
+    // The independent Douyin tab is now bound to the order. A later receipt
+    // check reopens Xingtu by task ID, so the upload launcher has finished.
+    if (page.targetId && page.targetId !== detail.targetId) {
+      await task.closeOwned?.([page.label], tab => tab.targetId === detail.targetId);
+    }
+  }
+  const context = { taskTitle, orderId, creator, category: categoryOf(record.identity) };
+  const ownSelection = attempt?.selected === true && attempt.page === page.label &&
+    attempt.taskId === taskId && attempt.videoId === videoId && attempt.orderId === orderId &&
+    attempt.source?.path === source.path && attempt.source.bytes === source.bytes && attempt.source.modifiedAt === source.modifiedAt;
+  const previewTimeout = bytes >= 200 * 1024 * 1024 ? 300000 : 120000;
+  let uploadMode = ownSelection ? 'uploaded' : 'reused';
+  let selectOriginal = false;
+  if (pageOrder(await page.url(), uploadPath)) {
+    const inspectSavedDraft = Boolean(pending || confirmed?.orderId === orderId);
+    if (!pending) {
+      await page.waitForFunction((allowDraft) => (allowDraft && document.body?.innerText.includes('继续编辑')) ||
+        Boolean(document.querySelector('input[type="file"]')), inspectSavedDraft, { timeout: visible.timeout });
+    }
+    if (inspectSavedDraft && (await snapshot(page)).includes('text "继续编辑"')) {
+      await page.click(exactText(draftPrompt), { label: '核对现有投稿草稿' });
+    } else if (!pending) {
+      if (!commit) return { status: '待确认', stage: 'video-ready', taskId, orderId, videoId };
+      selectOriginal = true;
+    }
+  }
+
+  const alreadyRetried = record.retryChecks?.some(item =>
+    item.evidence === uploadFailureEvidence && item.attempt?.orderId === orderId);
+  let retrying = false;
+  for (;;) {
+    try {
+      if (selectOriginal) {
+        await page.waitForSelector(uploadInput, { state: 'attached', timeout: visible.timeout });
+        const release = await acquireUploadSlot?.();
+        try {
+          const url = await page.url();
+          const boundOrder = pageOrder(url, uploadPath) ?? (retrying ? pageOrder(url, editorPath) : null);
+          check(boundOrder === orderId, '上传前页面已经离开本单');
+          if (retrying && pageOrder(url, editorPath)) await verifyEditorContext(page, context);
+          const selection = { taskId, videoId, orderId, page: page.label, source };
+          await beforeCommit(selection);
+          await page.setInputFiles(uploadInput, [sourcePath]);
+          const selectedSource = statSync(sourcePath);
+          check(selectedSource.size === source.bytes && selectedSource.mtimeMs === source.modifiedAt,
+            '选择文件期间原片发生变化，请核对同单上传');
+          await saveUploadSelection(selection);
+          uploadMode = 'uploaded';
+          if (retrying) await page.waitForFunction(() => !document.body?.innerText
+            .split('\n').some(line => /^上传失败[，,]\s*重新上传$/.test(line.trim())), undefined, { timeout: visible.timeout });
+          if (!await awaitUpload(page, previewTimeout)) {
+            return { status: '待核实', stage: 'video-ready', orderId, page: page.label, reason: '尚未读到本单上传完成状态' };
+          }
+        } finally {
+          release?.();
+        }
+      }
+      if (!await awaitPreview(page, previewTimeout)) {
+        return { status: '待核实', stage: 'video-ready', orderId, page: page.label, reason: '同单视频预览尚未就绪' };
+      }
+      break;
+    } catch (error) {
+      if (error.code !== 'XINGTU_UPLOAD_FAILED' || retrying || alreadyRetried ||
+          uploadMode !== 'uploaded' || !clearPendingRetry) throw error;
+      const url = await page.url();
+      check((pageOrder(url, uploadPath) ?? pageOrder(url, editorPath)) === orderId, '重传前未核实原抖音订单');
+      if (pageOrder(url, editorPath)) await verifyEditorContext(page, context);
+      await clearPendingRetry(uploadFailureEvidence);
+      retrying = selectOriginal = true;
+    }
+  }
+  await verifyEditorContext(page, context);
+  if (uploadMode === 'reused') {
+    const reviewed = confirmed?.orderId === orderId;
+    if (!reviewed && !await draftMatchesSource(page, sourcePath, await readEditor(page))) {
+      return { status: '草稿待核对', stage: 'video-ready', taskId, orderId, videoId, page: page.label };
+    }
+  }
+  const editor = await prepareEditor(page, { ...context, sheetCopy, caption, contextVerified: true });
+  await page.waitForFunction(publishEnabled, undefined, { timeout: visible.timeout });
+  return { taskId, orderId, videoId, uploadMode, editor, page: page.label, publishEnabled: true, issues: ['投稿时按飞书「是否含AI生成」设置声明'] };
+}
+
+const postStatus = /^(发布成功|已发布|投稿成功|视频审核中|审核中|平台审核中|审核通过|已投稿|待客户审核|客户确认中|作品审核中|作品已提交|内容已发布|提交成功|待审核|结果公示中|已完成|已结算|已结束)$/;
+const rejectedStatus = '平台审核拒绝';
+export const rejectedWorkStatus = /^(?:平台审核拒绝|客户已拒绝|客户审核拒绝|审核不通过|审核未通过)$/;
+const normalizedWork = value => value?.replace(/\s+/g, '');
+
+export function readCreatorOrderSnapshot(contents, taskId) {
+  const lines = contents.split('\n').map(line => line.trim());
+  const taskLine = lines.findIndex(line => line === `text "任务ID：${taskId}"` || line === `text "任务ID:${taskId}"`);
+  const title = lines[taskLine - 1]?.match(/^text "(.+)"$/)?.[1];
+  const quote = lines.findIndex(line => line === 'text "达人报价"');
+  const delivery = lines.findIndex(line => line === 'text "请制作视频，交付截止时间"');
+  const date = lines[delivery + 1]?.match(/^text "(\d{4})年(\d{1,2})月(\d{1,2})日"$/);
+  if (!title || quote < 0 || !/^text "[¥￥]300(?:\.00)?"$/.test(lines[quote + 1]) || delivery < 0 || !date) return null;
+  return { title, price: 300, deliveryDate: [date[1], date[2].padStart(2, '0'), date[3].padStart(2, '0')].join('-') };
+}
+
+async function readCreatorWorks(detail) {
+  return detail.evaluate(() => {
+    const list = document.querySelector('.video-list');
+    if (!list) return null;
+    return [...list.querySelectorAll('.video-info')].map(card => ({
+      caption: card.querySelector('.video-title')?.innerText?.trim(),
+      status: card.querySelector('.status-text')?.innerText?.trim(),
+      time: card.querySelector('.video-time')?.innerText?.trim(),
+      orderIds: [...card.querySelectorAll('a[href]')].map(link => URL.parse(link.href))
+        .filter(url => url?.origin === 'https://creator.douyin.com').map(url => url.searchParams.get('order_id')).filter(Boolean),
+    }));
+  });
+}
+
+export async function observeCreatorWorks(detail, timeout = visible.timeout, interval = 750) {
+  const deadline = Date.now() + timeout;
+  let works;
+  do {
+    works = await readCreatorWorks(detail);
+    if (works?.some(work => postStatus.test(work.status ?? '') || rejectedWorkStatus.test(work.status ?? ''))) return works;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return works;
+    await pause(Math.min(interval, remaining));
+  } while (true);
+}
+
+export async function inspectCreatorOrder(task, record) {
+  const taskId = record.taskId ?? record.identity.taskId;
+  const { creator } = accountFor(record.identity);
+  let detail;
+  try {
+    detail = await openCreatorTask(task, taskId, record.taskTitle, creator, 6000);
+  } catch (error) {
+    if (/waitForFunction timed out/.test(error.message)) return null;
+    throw error;
+  }
+  const order = readCreatorOrderSnapshot(await snapshot(detail), taskId);
+  if (!order || record.taskTitle && record.taskTitle !== order.title) return null;
+  // The platform renders an empty list wrapper before it loads submitted works.
+  const works = await observeCreatorWorks(detail);
+  if (!works) return null;
+  const evidence = { ...order, taskId, creator, videoId: record.identity.videoId, status: '已下单',
+    evidence: `达人详情 ${taskId} 显示该账号报价 ¥300、已进入制作视频并读取交付截止日 ${order.deliveryDate}` };
+  const expectedOrder = record.identity.orderId;
+  const knownTitle = record.videoTitle?.title ?? record.identity.specifiedTitle;
+  const expectedCaption = knownTitle ? captionFor({ sheetCopy: knownTitle, category: categoryOf(record.identity) }) : null;
+  const normalized = value => value?.replace(/\s+/g, '');
+  const submitted = works.filter(work => postStatus.test(work.status ?? '') || work.status === rejectedStatus);
+  const bound = submitted.filter(work => expectedOrder && expectedCaption &&
+    work.orderIds.length > 0 && work.orderIds.every(id => id === expectedOrder) &&
+    normalized(work.caption) === normalized(expectedCaption));
+  if (bound.length === 1 && postStatus.test(bound[0].status)) return { ...evidence, orderId: expectedOrder, post: {
+    taskId, orderId: expectedOrder, videoId: evidence.videoId, creator, defaultCover: null,
+    platformStatus: bound[0].status, evidence: `该任务作品卡的订单入口 ${expectedOrder}、完整作品简介和审核状态均已回读`,
+  } };
+  if (submitted.length) return { ...evidence, ambiguousPost: true };
+  return evidence;
+}
+
+function postEvidence(contents, workText) {
+  const lines = contents.split('\n').filter(line => line.trim());
+  const titles = lines.flatMap((line, index) => {
+    const text = line.match(/^(\s*)text "(.*)"$/);
+    if (!text || text[2] !== workText && !text[2].startsWith(workText + ' ') && !text[2].startsWith(workText + '#')) return [];
+    return [{ index, indent: text[1].length, title: text[2] }];
+  });
+  if (titles.length !== 1) return null;
+  const [{ index, indent, title }] = titles;
+  // 星图将作品文案、时间和审核状态放在同一个容器。越过容器会读到其他作品。
+  let time;
+  for (const line of lines.slice(index + 1)) {
+    const depth = line.length - line.trimStart().length;
+    if (depth < indent) break;
+    if (depth !== indent) continue;
+    const text = line.trim().match(/^text "(.*)"$/)?.[1];
+    if (!text) continue;
+    if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(text)) time = text;
+    if (time && (postStatus.test(text) || text === rejectedStatus)) return { status: text, title, time };
+  }
+  return null;
+}
+
+export function matchReviewWork(works, { caption, time, orderId }) {
+  if (caption) {
+    const matching = works.filter(work => normalizedWork(work.caption) === normalizedWork(caption) &&
+      (!time || work.time === time) && (!work.orderIds?.length || work.orderIds.every(id => id === orderId)));
+    if (matching.length === 1 && matching[0].time) return matching[0];
+    // Post-rejection re-audits on Xingtu can refresh .video-time while caption + orderId remain unique.
+    const sameCaptionAndOrder = works.filter(work => normalizedWork(work.caption) === normalizedWork(caption) &&
+      (!work.orderIds?.length || work.orderIds.every(id => id === orderId)));
+    if (sameCaptionAndOrder.length === 1 && sameCaptionAndOrder[0].time) return sameCaptionAndOrder[0];
+    return null;
+  }
+  if (orderId) {
+    const byOrder = works.filter(work => work.orderIds?.length > 0 && work.orderIds.every(id => id === orderId));
+    if (byOrder.length === 1 && byOrder[0].time) return byOrder[0];
+  }
+  return null;
+}
+
+async function rejectionReason(detail, work, hoverTimeout = 6000) {
+  const target = await detail.evaluate(({ caption, time, status }) => {
+    const normalize = value => value?.replace(/\s+/g, '');
+    const cards = [...document.querySelectorAll('.video-list .video-info')].filter(card =>
+      normalize(card.querySelector('.video-title')?.innerText) === normalize(caption) &&
+      card.querySelector('.video-time')?.innerText.trim() === time);
+    if (cards.length !== 1 || cards[0].querySelector('.status-text')?.innerText.trim() !== status) return null;
+    for (const node of document.querySelectorAll('[data-xingtu-review-target]')) node.removeAttribute('data-xingtu-review-target');
+    cards[0].setAttribute('data-xingtu-review-target', '');
+    return '[data-xingtu-review-target] .status-text';
+  }, work);
+  if (!target) return null;
+  await detail.hover(target);
+  const selector = '[data-xingtu-review-target] .audit-ban-reason';
+  try {
+    await detail.waitForFunction(sel => Boolean(document.querySelector(sel)?.textContent.trim()), selector, { timeout: hoverTimeout });
+  } catch (error) {
+    if (/waitForFunction timed out/.test(error.message)) return null;
+    throw error;
+  }
+  return detail.evaluate(({ caption, time, status, selector }) => {
+    const card = document.querySelector('[data-xingtu-review-target]');
+    const normalize = value => value?.replace(/\s+/g, '');
+    return normalize(card?.querySelector('.video-title')?.innerText) === normalize(caption) &&
+      card?.querySelector('.video-time')?.innerText.trim() === time &&
+      card?.querySelector('.status-text')?.innerText.trim() === status
+      ? document.querySelector(selector)?.textContent.trim() || null : null;
+  }, { ...work, selector });
+}
+
+export function captionFromReviewRecord(record) {
+  const receipt = record?.publication?.receipt;
+  return receipt?.workCaption ??
+    receipt?.evidence?.match(/作品「([\s\S]+)」显示 /)?.[1] ??
+    record?.receipts?.['video-ready']?.editor?.caption ?? null;
+}
+
+async function resolveRejectedWorkReason(detail, work) {
+  if (!rejectedWorkStatus.test(work.status ?? '')) return null;
+  const isPlatformBan = work.status === rejectedStatus;
+  const hovered = await rejectionReason(detail, work, isPlatformBan ? 6000 : 1500);
+  if (hovered) return hovered;
+  // Customer rejections ('客户已拒绝') often carry no platform ban tooltip; use the status text directly.
+  return isPlatformBan ? null : work.status;
+}
+
+export async function inspectPublicationReview(task, record) {
+  const receipt = record.publication.receipt;
+  const caption = captionFromReviewRecord(record);
+  if (!caption && !receipt.orderId) return null;
+  const detail = await openCreatorTask(task, receipt.taskId, record.taskTitle, receipt.creator, 8000);
+  const works = await observeCreatorWorks(detail, 6000);
+  const work = matchReviewWork(works ?? [], { caption, time: receipt.workPublishedAt, orderId: receipt.orderId });
+  if (!work) return null;
+  return { status: work.status, time: work.time, reason: await resolveRejectedWorkReason(detail, work) };
+}
+
+export async function inspectCreatorTaskBatch(page, { taskId, taskTitle, creator, entries }) {
+  await page.goto(submissionUrl(taskId).href);
+  await readCreatorTask(page, taskId, taskTitle, creator, 8000);
+  const works = await observeCreatorWorks(page, 4000);
+  const results = new Map();
+  for (const entry of entries) {
+    const receipt = entry.record.publication.receipt;
+    const caption = captionFromReviewRecord(entry.record);
+    if (!caption && !receipt.orderId) {
+      results.set(entry.key, null);
+      continue;
+    }
+    const work = matchReviewWork(works ?? [], { caption, time: receipt.workPublishedAt, orderId: receipt.orderId });
+    if (!work) {
+      results.set(entry.key, null);
+      continue;
+    }
+    const reason = await resolveRejectedWorkReason(page, work);
+    results.set(entry.key, { status: work.status, time: work.time, reason });
+  }
+  return results;
+}
+
+async function readPost(detail, { taskId, taskTitle, orderId, videoTitle, editor, creator }, waitForReview) {
+  await readCreatorTask(detail, taskId, taskTitle, creator);
+  const captionLead = editor?.caption?.split(/\s*#[\p{L}\p{M}\p{N}_]+/u)[0].trim();
+  const workText = editor?.title || captionLead || videoTitle?.title;
+  check(workText, '缺少已验收作品文案，无法核对投稿回执');
+  const retryDelays = [1500, 2500, 4000, 5000];
+  let rejection;
+  for (let attempt = 0; attempt < (waitForReview ? 5 : 1); attempt++) {
+    if (attempt) {
+      await detail.waitForTimeout(retryDelays[attempt - 1] ?? 5000);
+      await detail.reload();
+      await readCreatorTask(detail, taskId, taskTitle, creator);
+    }
+    if (waitForReview) {
+      try {
+        await detail.waitForFunction(text => document.body.innerText.includes(text), workText, { timeout: 1200 });
+      } catch (error) {
+        if (!String(error).includes('waitForFunction timed out')) throw error;
+      }
+    }
+    const evidence = postEvidence(await snapshot(detail), workText);
+    if (!evidence) continue;
+    if (evidence.status !== rejectedStatus) return evidence;
+    // An immediate rejection is a completed submission as well, once the same card gives its reason.
+    rejection = evidence;
+    const work = matchReviewWork(await readCreatorWorks(detail) ?? [], { caption: evidence.title, time: evidence.time, orderId });
+    const reason = work && await rejectionReason(detail, work);
+    if (reason) return { ...evidence, reason };
+  }
+  return rejection ?? null;
+}
+
+function checkedCoverPreviews(contents) {
+  const previews = contents.slice(contents.indexOf('text "设置封面"'), contents.indexOf('text "作品描述"'));
+  if (previews.includes('text "选择封面"')) return null;
+  if (!/\bimage\b[\s\S]{0,220}text "竖封面3:4"[\s\S]{0,420}\bimage\b[\s\S]{0,260}text "横封面4:3"/.test(previews)) return null;
+  return previews.includes('封面不佳') ? ['平台提示封面不佳'] : [];
+}
+
+function coverStep(contents) {
+  if (contents.includes('text "横封面预览（4:3）"') && contents.includes(button('完成'))) return 'horizontal';
+  if (contents.includes('text "竖封面预览（3:4）"') && contents.includes(button('设置横封面'))) return 'vertical';
+  return null;
+}
+
+async function saveDefaultCover(page, before = null) {
+  before ??= await snapshot(page);
+  const step = coverStep(before);
+  const existing = checkedCoverPreviews(before);
+  if (existing && !step) return existing;
+  if (!step) {
+    const cards = [...before.matchAll(/text "选择封面"\s+text "(竖封面3:4|横封面4:3)"/g)];
+    if (cards.length === 2 && cards[0][1] === '竖封面3:4') {
+      await page.click(`${exactText('选择封面')} >> nth=0`, { label: '打开默认竖封面' });
+    } else {
+      check(before.includes('text "竖封面3:4"') && before.includes('text "横封面4:3"'), '未核实两种默认封面入口');
+      await page.click(exactText('竖封面3:4'), { label: '打开默认竖封面' });
+    }
+  }
+  if (step !== 'horizontal') {
+    await page.waitForSelector(button('设置横封面'), visible);
+    await page.click(button('设置横封面'), { label: '采用默认竖封面' });
+  }
+  await page.waitForSelector(exactText('横封面预览（4:3）'), visible);
+  await page.click(button('完成'), { label: '保存默认双封面' });
+  await page.waitForSelector(button('设置竖封面'), { state: 'hidden', timeout: visible.timeout });
+  const deadline = Date.now() + 5000;
+  do {
+    const confirmed = checkedCoverPreviews(await snapshot(page));
+    if (confirmed) return confirmed;
+    await pause(300);
+  } while (Date.now() < deadline);
+  throw new Error('保存后未核实竖、横两张封面预览');
+}
+
+async function setDeclaration(page, declaration) {
+  const label = declaration === 'ai' ? '内容由AI生成' : '无需添加自主声明';
+  const contents = await snapshot(page);
+  const current = contents.match(/text "自主声明"[\s\S]{0,370}?text "(请选择自主声明|内容由AI生成|无需添加自主声明)"/)?.[1];
+  if (current === label || current === '请选择自主声明' && declaration === 'none') return;
+  check(current, '未识别抖音编辑页的自主声明字段');
+  await page.click(exactText(current), { label: '打开作品自主声明' });
+  await page.waitForSelector(exactText(label), visible);
+  await page.click(exactText(label), { label: '按飞书登记设置声明' });
+  await page.click(button('确定'), { label: '保存作品自主声明' });
+  const final = await snapshot(page);
+  check(final.includes(`text "${label}"`) || declaration === 'none' && final.includes('text "请选择自主声明"'),
+    '自主声明未回读到本单指定值');
+}
+
+async function waitForDouyinPublishAccepted(page, timeout = 3000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try {
+      const url = URL.parse(await page.url());
+      if (!url || url.pathname !== editorPath) return true;
+      if (typeof page.evaluate === 'function') {
+        const accepted = await page.evaluate(() => {
+          const text = document.body?.innerText ?? '';
+          if (/发布成功|投稿成功|作品提交成功/.test(text)) return true;
+          const buttons = [...document.querySelectorAll('button')].filter(b => b.innerText.trim() === '发布' && b.getClientRects().length > 0);
+          return buttons.length === 0;
+        });
+        if (accepted) return true;
+      } else {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+    await pause(200);
+  }
+  return false;
+}
+
+export async function publishCreatorVideo(task, context, { commit, beforeCommit, saveEditor, caption, withPublish = run => run() }) {
+  const { taskId, taskTitle, orderId, videoId, editorPage, editor, declaration, creator, category } = context;
+  const detail = await openCreatorTask(task, taskId, taskTitle, creator);
+  if (context.pending || context.next === 'verify-post') await detail.reload();
+  const evidence = await readPost(detail, context, Boolean(context.pending || context.next === 'verify-post' || context.recoveredOrder));
+  const receipt = (result, defaultCover, issues = []) => ({ taskId, orderId, videoId, creator,
+    defaultCover, platformStatus: result.status, workCaption: result.title, workPublishedAt: result.time,
+    ...(result.reason ? { rejectionReason: result.reason } : {}),
+    evidence: `星图任务 ${taskId} 作品「${result.title}」显示 ${result.status}`, issues });
+  if (context.recoveredOrder && !context.pending) {
+    const works = await readCreatorWorks(detail);
+    if (!works || evidence || works.some(work => postStatus.test(work.status ?? '') || work.status === rejectedStatus)) {
+      return { status: '平台已有作品或作品列表待核对', stage: 'posted', taskId, orderId, videoId };
+    }
+  }
+  if (evidence?.status === rejectedStatus && !evidence.reason) {
+    return { status: '待核实', stage: 'posted', taskId, orderId, videoId, reason: '平台拒绝原因尚未读到' };
+  }
+  if (evidence) return receipt(evidence, context.pending?.defaultCover ?? null);
+  if (context.pending || context.next === 'verify-post') return { status: '待核实', stage: 'posted', taskId, orderId, videoId };
+  const page = await findEditor(task, orderId, editorPage);
+  check(page, '未找到已核对的同单抖音编辑页');
+  await verifyEditorContext(page, context);
+  const initialEditor = await snapshot(page);
+  // The previous attempt may have left the cover dialog in front of the video preview.
+  const resumedCover = coverStep(initialEditor) ? await saveDefaultCover(page, initialEditor) : null;
+  let draft = await readEditor(page);
+  if (!(draft.width > 0 && draft.height > 0 && Number.isFinite(draft.duration) && draft.duration > 0)) {
+    if (!draft.width && (await snapshot(page)).includes('text "预览视频"')) {
+      await openVideoPreview(page);
+    }
+    await page.waitForFunction(previewReady, undefined, { timeout: visible.timeout });
+    draft = await readEditor(page);
+  }
+  check(editor && Math.abs(draft.duration - editor.duration) <= 0.25 && draft.width === editor.width && draft.height === editor.height,
+    `投稿前媒体规格与同单准备回执不一致（页面 ${draft.duration}s ${draft.width}×${draft.height}，回执 ${editor?.duration}s ${editor?.width}×${editor?.height}）`);
+  let prepared = editor;
+  const sheetCopy = context.videoTitle?.title;
+  const useSelectedTitle = sheetCopy !== editor.sheetCopy || context.videoTitle?.source === 'specified';
+  const configuredCaption = useSelectedTitle ? undefined : editor.caption ?? caption;
+  const expectedCaption = captionFor({ category, creator, sheetCopy, caption: configuredCaption });
+  if (!matchesCaption(editor, expectedCaption) || editor.sheetCopy !== sheetCopy || !matchesCaption(draft, expectedCaption)) {
+    prepared = await prepareVerifiedEditor(page, { taskTitle, orderId, category, creator, sheetCopy, caption: configuredCaption });
+    await saveEditor(prepared);
+  }
+  const issues = resumedCover ?? await saveDefaultCover(page);
+  if (!declaration) return { status: '待填写是否含AI生成', stage: 'posted', taskId, orderId, videoId, defaultCover: true, issues };
+  await setDeclaration(page, declaration);
+  await page.waitForFunction(publishEnabled, undefined, { timeout: visible.timeout });
+  if (!commit) return { status: '待确认', stage: 'posted', taskId, orderId, videoId, defaultCover: true, issues };
+  await withPublish(async () => {
+    const currentUrl = URL.parse(await page.url());
+    const validPath = currentUrl?.origin === douyinOrigin && currentUrl.pathname === editorPath &&
+      (currentUrl.searchParams.get('order_id') ? currentUrl.searchParams.get('order_id') === orderId : currentUrl.searchParams.get('enter_from') === 'draft');
+    check(validPath, '编辑页与本次星图投稿入口不一致');
+    check(matchesCaption(await readEditor(page), prepared.caption), '投稿前未确认空白标题、简介及已生效话题');
+    await beforeCommit({ taskId, orderId, videoId, defaultCover: true, declaration });
+    await page.click(publishButton, { label: '发布该单抖音作品' });
+    await waitForDouyinPublishAccepted(page);
+  });
+  await detail.reload();
+  const submitted = await readPost(detail, { ...context, editor: prepared }, true);
+  return submitted && (submitted.status !== rejectedStatus || submitted.reason) ?
+    receipt(submitted, true, issues) : { status: '待核实', stage: 'posted', taskId, orderId, videoId };
+}
