@@ -1,0 +1,12 @@
+{
+  "customerProfile": "替换为本机客户 Ego Profile 名称或 ID",
+  "软膜": {
+    "creator": "替换为平台显示的达人全名",
+    "creatorId": "替换为数字格式的达人星图 ID",
+    "space": "星图软膜达人",
+    "profileName": "替换为本机达人 Ego Profile 名称",
+    "templateId": "替换为数字格式的旧单任务 ID",
+    "templateName": "替换为旧单完整任务名",
+    "triggerAdminId": "替换为获授权管理员的飞书 open_id"
+  }
+}

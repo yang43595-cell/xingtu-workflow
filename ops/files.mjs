@@ -18,7 +18,8 @@ export const runtimeFiles = [
 
 export const packageFiles = [
   ...runtimeFiles, 'ops/files.mjs', 'ops/package.mjs', 'ops/render-rules.mjs', 'ops/doctor.mjs',
-  'package.json', 'deploy-sheet-trigger.mjs', 'sheet-trigger.rules.json', 'config/machine.example.json',
+  'package.json', 'deploy-sheet-trigger.mjs', 'sheet-trigger.rules.json',
+  'config/machine.example.json', 'config/categories.example.json',
   'README.md', '迁移与维护.md', '.gitignore', 'fill-xingtu.mjs',
   'eye-source-correction.test.mjs', 'ops-config.test.mjs', 'sheet-trigger.test.mjs', 'workflow.test.mjs',
 ];
