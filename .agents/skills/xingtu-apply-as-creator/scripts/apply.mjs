@@ -1,7 +1,6 @@
 import { creatorOrderSpaceFor, openOrderSpace } from '../../../../browser.mjs';
-import { accountFor } from '../../../../category.mjs';
-const application = {
-  price: '300',
+import { accountFor, defaultCategory, pricingFor } from '../../../../category.mjs';
+const baseApplication = {
   advantage: '1',
   idea: '1',
 };
@@ -71,10 +70,14 @@ async function confirmExistingContact(page) {
   await page.click(`@${confirm[1]}`, { label: '确认现有联系方式' });
 }
 
-export async function applyAsCreator({ taskId, category = '抛光', creator, submit = false, expectedTitle, verifyOnly = false, beforeCommit } = {}, managedTask) {
+export async function applyAsCreator({ taskId, category = defaultCategory, creator, submit = false, expectedTitle, verifyOnly = false, beforeCommit } = {}, managedTask) {
   if (typeof taskId !== 'string' || !/^\d+$/.test(taskId)) {
     throw new Error('请传入字符串形式的星图任务 ID');
   }
+  const application = {
+    price: String(pricingFor({ category }).price),
+    ...baseApplication,
+  };
 
   const account = managedTask && creator ? { creator } : accountFor({ category });
   creator ??= account.creator;

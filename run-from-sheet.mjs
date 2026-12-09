@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { accountFor } from './category.mjs';
+import { accountFor, pricingFor } from './category.mjs';
 import { attachSpace, check, closeCompletedOrderPages, createBrowserSession, creatorDetailPath, creatorOrderSpaceFor, customerDetailPath, customerOrderSpaceFor, customerSpace, hasPath, openOrderSpace, orderPages, sourceSpace, xingtuOrigin } from './browser.mjs';
 import { createWorkflow, isLocallyCreatedTask, readOrderPageState, stages, stagesFor } from './workflow.mjs';
 import { prepareCustomerTask, publishCustomerTask, orderFromCustomer } from './customer-actions.mjs';
@@ -103,7 +103,7 @@ const operations = {
       result = await applyAsCreator(appointment(cleared, true, beforeCommit), creatorPages);
     }
     if (['applied', 'already-applied'].includes(result.outcome)) {
-      if (result.price !== 300) return { stop: { ...result, status: '报名报价待核对' } };
+      if (result.price !== pricingFor(record.identity).price) return { stop: { ...result, status: '报名报价待核对' } };
       return { receipt: { ...result, status: '已报名' } };
     }
     return { stop: result };

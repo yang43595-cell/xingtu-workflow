@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test",
     "doctor": "node ops/doctor.mjs",
+    "init-brand": "node ops/init-brand.mjs",
     "deploy": "node deploy-sheet-trigger.mjs",
     "rules": "node ops/render-rules.mjs",
     "package": "node ops/package.mjs"

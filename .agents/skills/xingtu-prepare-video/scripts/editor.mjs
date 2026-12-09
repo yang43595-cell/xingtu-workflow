@@ -1,19 +1,26 @@
-const defaultCreator = '造物者官方旗舰店小气泡抛光面膜';
+import { categorySettingsFor, defaultCategory } from '../../../../category.mjs';
+
+const defaultCreator = categorySettingsFor(defaultCategory).creator ?? '';
 const editorPath = '/creator-micro/content/post/video';
 const titleSelector = 'input[placeholder="填写作品标题，为作品获得更多流量"]';
 const descriptionSelector = '.editor-comp-publish[contenteditable="true"]';
 
-const defaultCaption = '不必行色匆匆，不必光芒四射，不必成为别人，只需做自己。#清洁 #造物者温泉酸面膜 #油皮 #护肤 #油痘肌';
 const topicPattern = /#[\p{L}\p{M}\p{N}_]+/gu;
 const maxTopics = 5;
 const topicEntitySelector = 'a, [contenteditable="false"], [data-topic-id], [data-hashtag-id], [data-challenge-id], [class*="hashtag"], [class*="mention"], [class*="topic"]';
 const selectors = { titleSelector, descriptionSelector, topicEntitySelector };
 
-export function captionFor({ sheetCopy, caption, category = '抛光' } = {}) {
-  const text = caption ?? sheetCopy ?? (category === '抛光' ? defaultCaption : '');
+export function captionFor({ sheetCopy, caption, category = defaultCategory } = {}) {
+  const catSettings = categorySettingsFor(category);
+  const fallbackCaption = catSettings.defaultCaption ?? '';
+  const fallbackTopics = Array.isArray(catSettings.defaultTopics) && catSettings.defaultTopics.length
+    ? catSettings.defaultTopics
+    : topicNames(fallbackCaption);
+  const text = caption ?? sheetCopy ?? fallbackCaption;
   if (typeof text !== 'string' || !text.trim()) throw new Error('请提供作品简介');
-  const withTopics = category === '抛光' && caption === undefined && sheetCopy && !topicNames(text).length ?
-    `${text.trim()} ${topicNames(defaultCaption).join(' ')}` : text.trim();
+  const withTopics = fallbackTopics.length && caption === undefined && sheetCopy && !topicNames(text).length
+    ? `${text.trim()} ${fallbackTopics.join(' ')}`
+    : text.trim();
   let topicCount = 0;
   const result = withTopics.replace(topicPattern, topic => ++topicCount <= maxTopics ? topic : '').trim();
   if (result.length > 1000) throw new Error('作品简介超过 1000 字');

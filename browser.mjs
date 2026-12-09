@@ -1,38 +1,35 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-export const customerSpace = '星图角色接入';
-const customerSpaceAliases = new Set([customerSpace, '洋 刘', '星图广告主']);
+import { getBrandConfig } from './config/brand.mjs';
+import { categorySettingsFor, defaultCategory } from './category.mjs';
 
-const defaultSpaceProfiles = {
-  '星图角色接入': '洋 刘',
-  '洋 刘': '洋 刘',
-  '星图广告主': '洋 刘',
-  '星图官方号接单': '星图抛光',
-  '星图软膜达人': '星图软膜',
-  '星图眼膜达人': '星图眼膜',
-  '星图泥膜达人': '星图泥膜',
-};
-const categoriesConfigUrl = new URL('./.xingtu-local/categories.json', import.meta.url);
+const initialBrand = getBrandConfig();
+export const customerSpace = initialBrand.customer?.space || '星图角色接入';
+const customerSpaceLabel = initialBrand.customer?.profileName || customerSpace;
+
+function getCustomerSpaceAliases(currentBrand = getBrandConfig()) {
+  return new Set([
+    currentBrand.customer?.space || customerSpace,
+    ...(currentBrand.customer?.aliases ?? []),
+  ].filter(Boolean));
+}
 
 function configuredProfileSelector(spaceName) {
-  try {
-    const raw = JSON.parse(readFileSync(categoriesConfigUrl, 'utf8'));
-    if (spaceName === customerSpace && raw.customerProfile) return raw.customerProfile;
-    for (const item of Object.values(raw)) {
-      if (item && typeof item === 'object' && item.space === spaceName) {
-        if (item.profileId) return item.profileId;
-        if (item.profileName) return item.profileName;
-      }
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+  const currentBrand = getBrandConfig();
+  if (getCustomerSpaceAliases(currentBrand).has(spaceName)) {
+    return currentBrand.customer?.profileSelector ?? currentBrand.customer?.profileId ?? currentBrand.customer?.profileName ?? spaceName;
   }
-  return defaultSpaceProfiles[spaceName];
+  for (const item of Object.values(currentBrand.categories ?? {})) {
+    if (item && typeof item === 'object' && item.space === spaceName) {
+      if (item.profileId) return item.profileId;
+      if (item.profileName) return item.profileName;
+    }
+  }
+  return undefined;
 }
 
 function orderTag(record) {
   const identity = record?.identity ?? record ?? {};
-  const category = identity.category ?? '抛光';
+  const category = identity.category ?? defaultCategory;
   const sheet = identity.sheetId ? `${identity.sheetId}-` : '';
   const videoId = identity.videoId !== undefined && identity.videoId !== null ? String(identity.videoId).trim() : '';
   const taskId = String(record?.taskId ?? identity.taskId ?? '').trim();
@@ -60,7 +57,7 @@ export const sourceSpace = '红魔方取材';
 export const redMagicOrigin = 'https://rsspro.xmpaohong.com';
 export const redMagicListPath = '/rss/hmf/videoList';
 export const redMagicDetailPath = '/rss/hmf/videoDetail';
-const creatorName = '造物者官方旗舰店小气泡抛光面膜';
+const creatorName = categorySettingsFor(defaultCategory).creator ?? '';
 export const xingtuOrigin = 'https://www.xingtu.cn';
 export const taskListPath = '/ad/creator/user/task/management';
 export const customerDetailPath = '/ad/creator/recruitment/detail/';
@@ -101,8 +98,9 @@ export async function openOrderSpace(name, parentSpaceName, { create = true } = 
     profiles: typeof listProfiles === 'function' ? listProfiles : (typeof profiles === 'function' ? profiles : undefined),
   }) {
   const entries = await api.list();
-  const isCustomerParent = customerSpaceAliases.has(parentSpaceName);
-  const parents = entries.filter(entry => isCustomerParent ? customerSpaceAliases.has(entry.name) : entry.name === parentSpaceName);
+  const aliases = getCustomerSpaceAliases();
+  const isCustomerParent = aliases.has(parentSpaceName);
+  const parents = entries.filter(entry => isCustomerParent ? aliases.has(entry.name) : entry.name === parentSpaceName);
   const openProfiles = [...new Set(parents.map(entry => entry.profileId).filter(Boolean))];
   check(openProfiles.length <= 1 && (parents.length === 0 || openProfiles.length === 1),
     `无法唯一确定「${parentSpaceName}」空间的登录配置`);
@@ -537,7 +535,7 @@ export function recoverTabs(task, matches) {
 
 let customerReloginChain = Promise.resolve();
 
-function customerLoginError(message = '星图客户账号（「洋 刘」空间）登录失效或需完成一次滑块验证后继续') {
+function customerLoginError(message = `星图客户账号（「${customerSpaceLabel}」空间）登录失效或需完成一次滑块验证后继续`) {
   return Object.assign(new Error(message), { code: 'XINGTU_CUSTOMER_LOGIN_REQUIRED' });
 }
 
@@ -616,10 +614,10 @@ export async function ensureCustomerSession(page, targetUrl, { wait = pauseMs } 
         return { hasCaptcha, hasAutofill: email.length > 0 && password.length > 0, agreeChecked };
       });
       if (loginForm.hasCaptcha) {
-        throw customerLoginError('星图客户账号（「洋 刘」空间）登录出现滑块验证码，请在浏览器完成一次验证后继续');
+        throw customerLoginError(`星图客户账号（「${customerSpaceLabel}」空间）登录出现滑块验证码，请在浏览器完成一次验证后继续`);
       }
       if (!loginForm.hasAutofill) {
-        throw customerLoginError('星图客户账号（「洋 刘」空间）未检测到已保存的客户登录凭证，请在浏览器登录后继续');
+        throw customerLoginError(`星图客户账号（「${customerSpaceLabel}」空间）未检测到已保存的客户登录凭证，请在浏览器登录后继续`);
       }
       await page.click('input[name="email"]', { label: '激活已保存的客户邮箱凭证' });
       if (!loginForm.agreeChecked) {
@@ -641,7 +639,7 @@ export async function ensureCustomerSession(page, targetUrl, { wait = pauseMs } 
           [...document.querySelectorAll('iframe')].some(frame =>
             /verifycenter\/captcha|verify\.zijieapi\.com/i.test(frame.src || '') && frame.getBoundingClientRect().width > 0));
         if (gated) {
-          throw customerLoginError('星图客户账号（「洋 刘」空间）重登触发拼图滑块验证，请在浏览器完成一次验证后继续');
+          throw customerLoginError(`星图客户账号（「${customerSpaceLabel}」空间）重登触发拼图滑块验证，请在浏览器完成一次验证后继续`);
         }
       }
     }

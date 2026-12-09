@@ -1,21 +1,10 @@
 import { ensureCustomerSession, hasPath, taskListPath, xingtuOrigin } from './browser.mjs';
-import { categoryOf, categoryTaskTitle, templateFor } from './category.mjs';
+import { brandName, categoryOf, categoryTaskTitle, pricingFor, qianchuanAccountsFor, templateFor } from './category.mjs';
 import { readRegistration } from './registration.mjs';
 
 function validationError(message) {
   return Object.assign(new Error(message), { code: 'XINGTU_FORM_VALIDATION' });
 }
-
-const qianchuanAccountIds = [
-  '1771908417273869',
-  '1840316908971072',
-  '1825001157254211',
-  '1771908347695112',
-  '1771908448774280',
-  '1782147151966218',
-  '1840316938748992',
-  '1819411137948739',
-];
 
 const qianchuanField = 'css:.el-form-item:has(> label[for="syncToOceanengineForm.qianchuan.advertiser_ids"])';
 const qianchuanInput = qianchuanField + ' input:not([disabled]):not([readonly]), .el-form-item:has(> label[for="syncToOceanengineForm.qianchuan.advertiser_ids"]) textarea:not([disabled]):not([readonly]), .el-form-item:has(> label[for="syncToOceanengineForm.qianchuan.advertiser_ids"]) [contenteditable="true"]';
@@ -46,38 +35,38 @@ function matchesAccounts(state, expected) {
     expected.every(id => state.ids.includes(id));
 }
 
-export async function verifyQianchuanAccounts(page) {
-  if (!matchesAccounts(await page.evaluate(readQianchuanAccounts), qianchuanAccountIds)) {
+export async function verifyQianchuanAccounts(page, expectedAccounts = qianchuanAccountsFor()) {
+  if (!matchesAccounts(await page.evaluate(readQianchuanAccounts), expectedAccounts)) {
     throw validationError('巨量千川账户 ID 与本次配置的名单不一致');
   }
 }
 
 // This field accepts one ID per line. Commit each entry as the page instructs.
-export async function fillQianchuanAccounts(page) {
+export async function fillQianchuanAccounts(page, expectedAccounts = qianchuanAccountsFor()) {
   await page.waitForSelector(qianchuanField, { state: 'visible', timeout: 10000 });
   let state = await page.evaluate(readQianchuanAccounts);
   if (!state) throw validationError('未读到巨量千川账户 ID 列表');
-  if (matchesAccounts(state, qianchuanAccountIds)) return;
-  if (state.count !== state.ids.length || state.ids.some(id => !qianchuanAccountIds.includes(id))) {
+  if (matchesAccounts(state, expectedAccounts)) return;
+  if (state.count !== state.ids.length || state.ids.some(id => !expectedAccounts.includes(id))) {
     await page.click(qianchuanField + ' button',
       { label: '清空模板千川账户' });
     state = await page.evaluate(readQianchuanAccounts);
     if (!matchesAccounts(state, [])) throw validationError('千川账户列表清空后未回读为空');
   }
-  const missing = qianchuanAccountIds.filter(id => !state.ids.includes(id));
+  const missing = expectedAccounts.filter(id => !state.ids.includes(id));
   if (missing.length > 1 && typeof state.multilineValue === 'string') {
     const input = qianchuanInput + ' >> nth=-1';
     const value = state.multilineValue.trim();
     await page.fill(input, [value, ...missing].filter(Boolean).join('\n'));
     let next = await page.evaluate(readQianchuanAccounts);
-    if (next && next.count < qianchuanAccountIds.length) {
+    if (next && next.count < expectedAccounts.length) {
       await page.press(input, 'Enter');
       next = await page.evaluate(readQianchuanAccounts);
     }
-    if (matchesAccounts(next, qianchuanAccountIds)) return;
+    if (matchesAccounts(next, expectedAccounts)) return;
     if (next) state = next;
   }
-  for (const id of qianchuanAccountIds) {
+  for (const id of expectedAccounts) {
     if (state.ids.includes(id)) continue;
     const input = qianchuanInput + ' >> nth=-1';
     const value = state.multilineValue?.trim();
@@ -88,7 +77,7 @@ export async function fillQianchuanAccounts(page) {
     if (!matchesAccounts(next, [...state.ids, id])) throw validationError(`千川账户 ${id} 未通过添加回读`);
     state = next;
   }
-  await verifyQianchuanAccounts(page);
+  await verifyQianchuanAccounts(page, expectedAccounts);
 }
 
 export async function prepareTaskForm(task, options = {}) {
@@ -234,12 +223,21 @@ export async function prepareTaskForm(task, options = {}) {
     const templateNotes = await page.evaluate(() => [...document.querySelectorAll('textarea')].map(field => field.value));
     t1 = performance.now();
     stage = '填写任务基本信息';
+    const pricing = pricingFor({ category });
+    const budgetStr = String(pricing.budget);
+    const serviceFee = Math.round(pricing.budget * 0.05);
+    const totalAmount = pricing.budget + serviceFee;
+    const formatMoney = num => num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const budgetFormatted = formatMoney(pricing.budget);
+    const feeFormatted = formatMoney(serviceFee);
+    const totalFormatted = formatMoney(totalAmount);
+
     let s = await page.snapshot({scope:'full_page'});
     const name1 = ref(s, /任务名称（自己看）[\s\S]*?textbox \[ref=(\d+)/);
     const name2 = ref(s, /达人侧任务名称（达人看）[\s\S]*?textbox \[ref=(\d+)/);
     const budget = 'input[placeholder="请输入本次预算金额，仅支持输入整数"]';
-    if (await page.evaluate(selector => document.querySelector(selector)?.value, budget) !== '10000') {
-      await page.fill(budget, '10000');
+    if (await page.evaluate(selector => document.querySelector(selector)?.value, budget) !== budgetStr) {
+      await page.fill(budget, budgetStr);
     }
     await page.fill(name1,o.name); await page.fill(name2,o.name);
     const ip = 'input[placeholder="请选择IP活动"]';
@@ -283,15 +281,18 @@ export async function prepareTaskForm(task, options = {}) {
     await checkChoice('用于品牌直播间引流投放', true);
 
     stage = '填写和核对巨量千川账户';
-    await fillQianchuanAccounts(page);
+    await fillQianchuanAccounts(page, qianchuanAccountsFor({ category }));
 
     stage = '核对模板与费用';
-    await page.waitForFunction(() => {
+    await page.waitForFunction(({ budgetFormatted, feeFormatted, totalFormatted }) => {
       const text = document.body.innerText;
-      return /任务金额\s*[￥¥]?\s*10,000\.00/.test(text) &&
-        /平台服务费\s*[￥¥]?\s*500\.00/.test(text) && /总计\s*[￥¥]?\s*10,500\.00/.test(text);
-    }, undefined, { timeout: 15000 });
-    const checks=['不关联IP','未开启平台派单','10,000.00','500.00','10,500.00','造物者',...(template.requiredIds ?? []),'按一口价结算','自助招募'];
+      const esc = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`任务金额\\s*[￥¥]?\\s*${esc(budgetFormatted)}`).test(text) &&
+        new RegExp(`平台服务费\\s*[￥¥]?\\s*${esc(feeFormatted)}`).test(text) &&
+        new RegExp(`总计\\s*[￥¥]?\\s*${esc(totalFormatted)}`).test(text);
+    }, { budgetFormatted, feeFormatted, totalFormatted }, { timeout: 15000 });
+    const checks=['不关联IP','未开启平台派单',budgetFormatted,feeFormatted,totalFormatted,
+      ...(brandName ? [brandName] : []),...(template.requiredIds ?? []),'按一口价结算','自助招募'];
     const missingInDom = await page.evaluate(values => {
       const combined = `${document.body?.innerText ?? ''}\n${[...document.querySelectorAll('input, textarea')].map(el => el.value ?? '').join('\n')}`;
       return values.filter(value => !combined.includes(value));
@@ -317,23 +318,23 @@ export async function prepareTaskForm(task, options = {}) {
     }
     await checkChoice('180天', true);
     // Read state from actual form controls, with labels resolved from their visible parents.
-    const states=await page.evaluate(({name})=>{
+    const states=await page.evaluate(({name, price, maxPrice})=>{
       const inputs = [...document.querySelectorAll('input')];
       const notes = [...document.querySelectorAll('textarea')].map(e=>e.value);
       const switches=[...document.querySelectorAll('[role=switch]')].map(e=>e.getAttribute('aria-checked'));
       return {
         taskNameCount: inputs.filter(input => input.value === name).length,
         budget: inputs.find(input => input.placeholder.includes('请输入本次预算金额'))?.value,
-        quotedPrices: [300, 301].map(price => inputs.some(input => input.value === String(price))),
+        quotedPrices: [price, maxPrice].map(p => inputs.some(input => input.value === String(p))),
         ip: document.querySelector('.ip-activity-selector .xt-select__selection .xt-select__label')?.textContent.trim(),
         notes,
         taskRequirements: notes.filter(value=>value==='1').length,
         productIntroduction: notes.includes('11'),
         switches,
       };
-    }, {name:o.name});
-    if (states.taskNameCount !== 2 || states.budget !== '10000' || !states.quotedPrices.every(Boolean)) fail('任务名称或金额回读不符');
-    const notesMatch = category === '抛光' ? states.taskRequirements === 2 && states.productIntroduction :
+    }, { name: o.name, price: pricing.price, maxPrice: pricing.maxPrice });
+    if (states.taskNameCount !== 2 || states.budget !== budgetStr || !states.quotedPrices.every(Boolean)) fail('任务名称或金额回读不符');
+    const notesMatch = template.strictPolishNotes ? states.taskRequirements === 2 && states.productIntroduction :
       JSON.stringify(states.notes) === JSON.stringify(templateNotes);
     delete states.notes;
     if (states.ip !== '不关联IP' || !notesMatch) fail('IP、制作要求或产品介绍回读不符');

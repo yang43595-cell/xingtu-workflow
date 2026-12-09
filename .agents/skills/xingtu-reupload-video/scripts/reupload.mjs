@@ -9,7 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { accountFor, categoryOf } from '../../../../category.mjs';
-import { executable, stateDirectory as defaultStateDirectory } from '../../../../config/machine.mjs';
+import { activeBrandId, activeStateDirectory as defaultStateDirectory, extractBrandFromArgs } from '../../../../config/brand.mjs';
+import { executable } from '../../../../config/machine.mjs';
 import { sheets } from '../../../../config/workbook.mjs';
 import {
   claimedTrigger, originalSheet, readSheetTriggersAsync, readVideoTitlesAsync,
@@ -39,7 +40,8 @@ export function resolveSheetFilter(sheetOption) {
   return trimmed;
 }
 
-export function parseCliArgs(argv = process.argv.slice(2)) {
+export function parseCliArgs(rawArgv = process.argv.slice(2)) {
+  const argv = extractBrandFromArgs(rawArgv).argv;
   const options = {
     videoId: undefined,
     sheetId: undefined,
@@ -386,6 +388,7 @@ export function applyLedgerReuploadUpdate({
 
 async function defaultRunBrowserWorker(payload) {
   const script = [
+    `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};`,
     `const { runBrowserReupload } = await import(${JSON.stringify(workerUrl)});`,
     `const res = await runBrowserReupload(${JSON.stringify(payload)});`,
     `console.log(${JSON.stringify(RESULT_MARKER)} + JSON.stringify(res));`,
@@ -668,7 +671,8 @@ function printHelp() {
     '用法: node .agents/skills/xingtu-reupload-video/scripts/reupload.mjs <成片ID> [选项]',
     '',
     '选项:',
-    '  --sheet <子表ID|品类>   指定子表（如 抛光 / 软膜 / 眼膜），同成片多表登记时必填',
+    '  --brand <品牌标识>       指定要操作的品牌配置（默认 zaowuzhe）',
+    '  --sheet <子表ID|品类>   指定子表（如品类名称或子表 ID），同成片多表登记时必填',
     '  --row <行号>            指定飞书行号消歧',
     '  --caption <文案>        覆盖本次作品简介（默认读飞书指定标题，否则沿用原单已抽标题）',
     '  --prepare-only          上传新版视频并配好封面/声明后停在「发布」前，保留页面供人工核对',

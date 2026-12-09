@@ -1,5 +1,6 @@
 """Resolve an exact RedMagic finished video, precheck header fast, or stream its original to disk."""
 import json
+import os
 import re
 import shutil
 import signal
@@ -12,9 +13,22 @@ from pathlib import Path
 from adapters.redmagic import RedMagicOpenAPIClient, resolve_redmagic_mp4_urls
 
 
+def _category_prefix_regex():
+    raw = os.environ.get("XINGTU_CATEGORY_PREFIXES", "抛光,软膜,眼膜,泥膜")
+    parts = [re.escape(item.strip()) for item in raw.split(",") if item.strip()]
+    if not parts:
+        return None
+    return re.compile(rf"^(?:{'|'.join(parts)})[-‐‑–—]\s*")
+
+
+_PREFIX_RE = _category_prefix_regex()
+
+
 def normalized_name(name):
-    name = re.sub(r"^(?:抛光|软膜|眼膜|泥膜)[-‐‑–—]\s*", "", name.strip())
-    return " ".join(name.split())
+    text = name.strip()
+    if _PREFIX_RE is not None:
+        text = _PREFIX_RE.sub("", text)
+    return " ".join(text.split())
 
 
 def resolve_video_metadata(video_id, expected_name, allow_eye_correction):

@@ -1,10 +1,11 @@
+import { activeStateDirectory, extractBrandFromArgs } from './config/brand.mjs';
 import { sheets } from './config/workbook.mjs';
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { randomInt } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { accountFor, categoryOf, categoryTaskTitle, templateFor } from './category.mjs';
+import { accountFor, categoryOf, categoryTaskTitle, pricingFor, templateFor } from './category.mjs';
 import { creatorOrderSpaceFor, customerOrderSpaceFor } from './browser.mjs';
 import {
   correctEyeSourceName, correctEyeSourceNameAsync, findSameRegistration,
@@ -23,7 +24,7 @@ export const stages = ['source-verified', 'form-ready', 'task-published', 'assig
 const existingStages = ['assigned', 'source-verified', 'enrolled', 'ordered', 'video-ready'];
 const externalStages = new Set(['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready']);
 const publicationCommands = ['publish-status', 'publish-prepare', 'publish-editor', 'publish-begin', 'publish-retry', 'publish-record', 'publish-writeback'];
-const stateDirectory = fileURLToPath(new URL('./.xingtu-local/', import.meta.url));
+const stateDirectory = activeStateDirectory;
 const postedStatus = /^(发布成功|已发布|投稿成功|视频审核中|审核中|平台审核中|审核通过|已投稿|待客户审核|客户确认中|作品审核中|作品已提交|内容已发布|提交成功|待审核|结果公示中|已完成|已结算|已结束)$/;
 const terminalPlatformStatus = /^(结果公示中|已完成|已结算|已结束)$/;
 
@@ -226,14 +227,16 @@ function validateReceipt(stage, receipt, record, resolveSource) {
       return { videoId: receipt.videoId, sDrivePath: receipt.sDrivePath, redMagicName: receipt.redMagicName,
         evidence: receipt.evidence, ...file };
     }
-    case 'form-ready':
+    case 'form-ready': {
+      const pricing = pricingFor(record.identity);
       requireCheck(receipt.name === record.taskTitle && (
         receipt.status === 'prepared' &&
-        receipt.states?.budget === '10000' && receipt.states.quotedPrices?.length === 2 &&
+        receipt.states?.budget === String(pricing.budget) && receipt.states.quotedPrices?.length === 2 &&
         receipt.states.quotedPrices.every(verified => verified === true) ||
-        receipt.status === 'existing-task' && numericId(receipt.taskId) && receipt.budget === 10000 &&
-        receipt.minimum === 300 && receipt.maximum === 301), '填表或已有任务回执的名称、预算或报价不符');
+        receipt.status === 'existing-task' && numericId(receipt.taskId) && receipt.budget === pricing.budget &&
+        receipt.minimum === pricing.price && receipt.maximum === pricing.maxPrice), '填表或已有任务回执的名称、预算或报价不符');
       break;
+    }
     case 'task-published': {
       const existingTaskId = record.receipts['form-ready']?.taskId;
       requireCheck(receipt.title === record.taskTitle && numericId(receipt.taskId) && receipt.status === '已发布',
@@ -248,15 +251,19 @@ function validateReceipt(stage, receipt, record, resolveSource) {
         requireCheck(typeof receipt.title === 'string' && receipt.title.trim(), '需要从星图详情回读已有任务的实际名称');
       }
       break;
-    case 'enrolled':
-      requireCheck(receipt.taskId === taskId && receipt.creator === creator && receipt.price === 300 &&
-        receipt.status === '已报名', '需要对应任务和达人的 300 元报名回执');
+    case 'enrolled': {
+      const expectedPrice = pricingFor(record.identity).price;
+      requireCheck(receipt.taskId === taskId && receipt.creator === creator && receipt.price === expectedPrice &&
+        receipt.status === '已报名', `需要对应任务和达人的 ${expectedPrice} 元报名回执`);
       break;
-    case 'ordered':
-      requireCheck(receipt.taskId === taskId && receipt.creator === creator && receipt.price === 300 &&
+    }
+    case 'ordered': {
+      const expectedPrice = pricingFor(record.identity).price;
+      requireCheck(receipt.taskId === taskId && receipt.creator === creator && receipt.price === expectedPrice &&
         /^\d{4}-\d{2}-\d{2}$/.test(receipt.deliveryDate) && receipt.status === '已下单',
         '需要目标行的已下单回执、报价和实际交付截止日');
       break;
+    }
     case 'video-ready': {
       const expectedCaption = record.videoTitle?.source === 'specified' ?
         captionFor({ sheetCopy: record.videoTitle.title, category: categoryOf(record.identity) }) : receipt.editor?.caption;
@@ -854,8 +861,9 @@ export function createWorkflow({
     if (command === 'reconcile-order') {
       const taskId = taskIdFor(record) ?? current.taskId;
       const { creator } = accountFor(record.identity);
+      const expectedPrice = pricingFor(record.identity).price;
       requireCheck(numericId(taskId) && receipt?.taskId === taskId && receipt.videoId === record.identity.videoId &&
-        receipt.creator === creator && receipt.price === 300 && /^\d{4}-\d{2}-\d{2}$/.test(receipt.deliveryDate) &&
+        receipt.creator === creator && receipt.price === expectedPrice && /^\d{4}-\d{2}-\d{2}$/.test(receipt.deliveryDate) &&
         receipt.status === '已下单' && typeof receipt.title === 'string' && receipt.title.trim() &&
         (!record.taskTitle || record.taskTitle === receipt.title) && typeof receipt.evidence === 'string' && receipt.evidence.trim(),
       '需要同任务、达人、成片和报价的真实订单证据');
@@ -1174,7 +1182,7 @@ export function createWorkflow({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [, , command, argument, payload, rowArgument] = process.argv;
+  const [command, argument, payload, rowArgument] = extractBrandFromArgs(process.argv.slice(2)).argv;
   const rowFirst = ['status', 'start', 'refresh-source', 'sync-ids', 'video-title', 'writeback', ...publicationCommands].includes(command);
   const rowValue = rowFirst ? argument : rowArgument;
   try {

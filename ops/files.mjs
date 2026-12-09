@@ -1,7 +1,7 @@
 // Explicit allowlist shared by deployment and distribution. Personal state and
 // credentials live outside this list, even when the project is already in use.
 export const runtimeFiles = [
-  'config/machine.mjs', 'config/workbook.mjs', 'adapters/redmagic.py',
+  'config/brand.mjs', 'config/machine.mjs', 'config/workbook.mjs', 'adapters/redmagic.py',
   'browser.mjs', 'category.mjs', 'creator-post.mjs', 'customer-actions.mjs',
   'draft-media.mjs', 'feishu-edit-events.mjs', 'publication-review.mjs', 'registration.mjs',
   'run-from-sheet.mjs', 'sheet-trigger.mjs', 'source-api.mjs', 'source-api.py',
@@ -21,9 +21,9 @@ export const runtimeFiles = [
 ];
 
 export const packageFiles = [
-  ...runtimeFiles, 'ops/files.mjs', 'ops/package.mjs', 'ops/render-rules.mjs', 'ops/doctor.mjs',
+  ...runtimeFiles, 'ops/files.mjs', 'ops/package.mjs', 'ops/render-rules.mjs', 'ops/doctor.mjs', 'ops/init-brand.mjs',
   'package.json', 'deploy-sheet-trigger.mjs', 'sheet-trigger.rules.json',
-  'config/machine.example.json', 'config/categories.example.json',
+  'config/machine.example.json', 'config/categories.example.json', 'config/brands/brand.example.json',
   'README.md', '迁移与维护.md', '.gitignore', 'fill-xingtu.mjs',
   'eye-source-correction.test.mjs', 'historical-faults.test.mjs', 'ops-config.test.mjs', 'reupload.test.mjs', 'sheet-trigger.test.mjs', 'workflow.test.mjs',
 ];

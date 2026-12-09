@@ -1,10 +1,11 @@
+import { activeBrandId, activeStateDirectory, defaultBrandId, extractBrandFromArgs } from './config/brand.mjs';
 import { executable } from './config/machine.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { customerOrderSpaceFor } from './browser.mjs';
 import { isXingtuQuietHours, nextBeijingMorningTen, nextXingtuOpenTime, wakeWorkbook } from './feishu-edit-events.mjs';
 import { clearOccupiedTaskIdAsync, correctSourceVideoIdAsync, findSameRegistration, readSheetTriggers, readSheetTriggersAsync, waitsForTaskId, sameSheet, readTriggerProtection, readTriggerProtectionAsync, claimedTrigger, finishedTrigger, triggerResults, videoIdFrom, writeProgressBatch, writeProgressBatchAsync, writeSheetTrigger, writeSheetTriggerAsync, isPostedPublicationStatus, isRejectedPublicationStatus, isTransientFeishuError, isTriggerSheet } from './registration.mjs';
@@ -13,7 +14,7 @@ import { createOrderBrowserSession, runFromSheet } from './run-from-sheet.mjs';
 import { correctedEyeIdentity, createWorkflow } from './workflow.mjs';
 import { auditPublicationReviewBatch, hasDuePublicationReview } from './publication-review.mjs';
 
-const source = 'xingtu-sheet';
+const source = activeBrandId === defaultBrandId ? 'xingtu-sheet' : `xingtu-sheet-${activeBrandId}`;
 const eventType = 'order.requested';
 const exceptionType = 'order.needs-review';
 const recoveryType = 'order.resume-reviewed';
@@ -28,7 +29,7 @@ function reportOrderException(request, row, detail) {
   const { sheetId, category, videoId } = request.identity;
   return exceptionEvent(request.event.id, row, videoId, JSON.stringify({ sheetId, category, row, videoId, ...detail }));
 }
-const queuePath = fileURLToPath(new URL('./.xingtu-local/sheet-trigger.json', import.meta.url));
+const queuePath = join(activeStateDirectory, 'sheet-trigger.json');
 const allow = ['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready', 'posted'];
 const R = triggerResults;
 const finishedResult = status => isRejectedPublicationStatus(status) ? R.rejected : R.submitted;
@@ -1342,8 +1343,10 @@ function reportEvents(summary, events) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const cliArgs = extractBrandFromArgs(process.argv.slice(2)).argv;
+  const subcommand = cliArgs[0];
   const context = process.env.AGENT_AUTOLOOP_CONTEXT;
-  if (process.argv[2] === 'resume-reviewed') {
+  if (subcommand === 'resume-reviewed') {
     const targets = automationEvents(context, recoveryType).flatMap(event => {
       let detail;
       try { detail = JSON.parse(event.detail); } catch { return []; }
@@ -1359,8 +1362,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (result.resumed?.length || result.accepted?.length) await wakeWorkbook('Codex 核对后按星图原单续跑').catch(error =>
         console.error('唤醒查表失败，下一轮定时检查将继续：', error.message));
     }
-  } else if (process.argv[2] === 'resume-received') {
-    const rawArgs = process.argv.slice(3);
+  } else if (subcommand === 'resume-received') {
+    const rawArgs = cliArgs.slice(1);
     const rebind = rawArgs.includes('--rebind');
     const targets = rawArgs.filter(value => value !== '--rebind').map(value => {
       const [sheetId, row, videoId, extra] = value.split(':');
@@ -1376,13 +1379,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(result));
     if (result.resumed?.length || result.accepted?.length) await wakeWorkbook('按已领取的原勾选恢复星图订单').catch(error =>
       console.error('唤醒查表失败，下一轮定时检查将继续：', error.message));
-  } else if (process.argv[2] === 'run') {
+  } else if (subcommand === 'run') {
     const events = automationEvents(context, eventType);
     const marker = 'XINGTU_SHEET_RESULT=';
-    const script = `const { runFromAutomation } = await import(${JSON.stringify(import.meta.url)});\n` +
+    const script = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
+      `const { runFromAutomation } = await import(${JSON.stringify(import.meta.url)});\n` +
       `console.log(${JSON.stringify(marker)} + JSON.stringify(await runFromAutomation(${JSON.stringify(context)})));`;
     const runner = spawnSync(executable('browser'), ['nodejs', '-e', script], {
-      encoding: 'utf8', maxBuffer: 1024 * 1024,
+      encoding: 'utf8', maxBuffer: 1024 * 1024, env: { ...process.env, XINGTU_BRAND: activeBrandId },
     });
     const output = `${runner.stdout ?? ''}\n${runner.stderr ?? ''}`;
     const line = output.split('\n').find(text => text.startsWith(marker));
@@ -1421,11 +1425,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (events.length) reportEvents('星图登记表有一条待处理勾选', events);
     else if (!existsSync(`${queuePath}.worker`) && canRunIdlePublicationAudit(auditMarkerPath) && hasDuePublicationReview()) {
       recordIdlePublicationAudit(auditMarkerPath);
-      const audit = `const { createSheetTrigger } = await import(${JSON.stringify(import.meta.url)});\n` +
+      const audit = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
+        `const { createSheetTrigger } = await import(${JSON.stringify(import.meta.url)});\n` +
         `const { auditPublicationReviewBatch } = await import(${JSON.stringify(new URL('./publication-review.mjs', import.meta.url).href)});\n` +
         `console.log("XINGTU_AUDIT_RESULT=" + JSON.stringify(await createSheetTrigger().whileIdle(() => auditPublicationReviewBatch({ batchSize: ${idleAuditBatchSize} }))));`;
       const runner = spawnSync(executable('browser'), ['nodejs', '-e', audit], {
         encoding: 'utf8', timeout: idleAuditTimeoutMs, maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, XINGTU_BRAND: activeBrandId },
       });
       const output = `${runner.stdout ?? ''}\n${runner.stderr ?? ''}`;
       const line = output.split('\n').find(text => text.startsWith('XINGTU_AUDIT_RESULT='));

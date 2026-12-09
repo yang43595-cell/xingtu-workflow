@@ -1,42 +1,33 @@
-import { readFileSync } from 'node:fs';
+import { getBrandConfig } from './config/brand.mjs';
 
-const polishing = {
-  creator: '造物者官方旗舰店小气泡抛光面膜',
-  creatorId: '7714238583402987562',
-  space: '星图官方号接单',
-  requiredIds: ['1840316938748992', '3751327060468039907'],
-  templateId: '7714991425498447923',
-  templateName: '抛光-12.3刘洋 外星人-毛孔开头-删功效',
-};
+const initialBrand = getBrandConfig();
+export const brandName = initialBrand.brandName;
+export const customerAccount = Object.freeze({ ...initialBrand.customer });
+export const categories = Object.keys(initialBrand.categories ?? {});
+export const defaultCategory = initialBrand.defaultCategory ?? categories[0];
 
-export const categories = ['抛光', '软膜', '眼膜', '泥膜'];
-const configFile = new URL('./.xingtu-local/categories.json', import.meta.url);
-
-function settingsFor(category) {
-  const defaults = category === '抛光' ? polishing : {};
-  try {
-    const overrides = JSON.parse(readFileSync(configFile, 'utf8'));
-    return { ...defaults, ...overrides[category] };
-  } catch (error) {
-    if (error.code === 'ENOENT') return defaults;
-    throw error;
-  }
+export function categorySettingsFor(category = defaultCategory) {
+  return getBrandConfig().categories?.[category] ?? {};
 }
 
 export function triggerAdminFor(category) {
-  return settingsFor(category).triggerAdminId;
+  return categorySettingsFor(category).triggerAdminId;
 }
 
-export function categoryOf(entry) {
-  const category = entry.category ?? '抛光'; // Historical receipts predate the category column.
-  if (!categories.includes(category)) throw new Error('请在登记表「品类」选择抛光、软膜、眼膜或泥膜');
+export function categoryOf(entry = {}) {
+  const category = entry.category ?? defaultCategory;
+  const currentCategories = Object.keys(getBrandConfig().categories ?? {});
+  const allowed = currentCategories.length ? currentCategories : categories;
+  if (!allowed.includes(category)) {
+    throw new Error(`请在登记表「品类」选择${allowed.join('、')}`);
+  }
   return category;
 }
 
 export function accountFor(entry) {
   const category = categoryOf(entry);
-  const settingsForCategory = entry.account ?? settingsFor(category);
-  const { creator, creatorId, space } = settingsForCategory;
+  const settings = entry?.account ?? categorySettingsFor(category);
+  const { creator, creatorId, space } = settings;
   if (!creator?.trim() || typeof creatorId !== 'string' || !/^\d+$/.test(creatorId) || !space?.trim()) {
     throw new Error(`「${category}」的达人账号、星图 ID 和登录空间待配置`);
   }
@@ -45,9 +36,34 @@ export function accountFor(entry) {
 
 export function templateFor(entry) {
   const category = categoryOf(entry);
-  const template = settingsFor(category);
-  if (!(typeof template.templateId === 'string' && /^\d+$/.test(template.templateId)) || !template.templateName) throw new Error(`「${category}」的创建星图模板待配置`);
+  const template = categorySettingsFor(category);
+  if (!(typeof template.templateId === 'string' && /^\d+$/.test(template.templateId)) || !template.templateName) {
+    throw new Error(`「${category}」的创建星图模板待配置`);
+  }
   return template;
+}
+
+export function qianchuanAccountsFor(entry = {}) {
+  const brand = getBrandConfig();
+  const category = entry?.category ? categoryOf(entry) : defaultCategory;
+  const settings = brand.categories?.[category] ?? {};
+  const list = Array.isArray(settings.qianchuanAccountIds) && settings.qianchuanAccountIds.length
+    ? settings.qianchuanAccountIds
+    : (brand.qianchuanAccountIds ?? []);
+  return list.map(id => String(id).trim()).filter(Boolean);
+}
+
+export function pricingFor(entry = {}) {
+  const brand = getBrandConfig();
+  const category = entry?.category ? categoryOf(entry) : defaultCategory;
+  const settings = brand.categories?.[category] ?? {};
+  return {
+    budget: 10000,
+    price: 300,
+    maxPrice: 301,
+    ...(brand.pricing ?? {}),
+    ...(settings.pricing ?? {}),
+  };
 }
 
 export function categoryTaskTitle(entry) {

@@ -1,11 +1,11 @@
+import { activeStateDirectory, categoryPrefixPattern } from './config/brand.mjs';
 import { executable } from './config/machine.mjs';
-import { categoryOf, triggerAdminFor } from './category.mjs';
+import { categories, categoryOf, defaultCategory, triggerAdminFor } from './category.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { workbookToken, sheets } from './config/workbook.mjs';
+import { activeSheets, feishuProfile, shareTasksAcrossSheets, shareableSheets, sheets, workbookToken } from './config/workbook.mjs';
 export { workbookToken };
 export const triggerResults = {
   received: '收到', completed: '完成', queued: '已排队｜等待办理',
@@ -32,8 +32,7 @@ export const finishedTrigger = value => [triggerResults.completed, triggerResult
 export const claimedTrigger = value => isValidTriggerResult(value) && value !== triggerResults.waitingId && !finishedTrigger(value);
 const workbookEndpoint = `/open-apis/sheets/v2/spreadsheets/${workbookToken}`;
 const valuesEndpoint = `${workbookEndpoint}/values`;
-export const originalSheet = sheets.抛光;
-const activeSheets = { [originalSheet]: '抛光', [sheets.软膜]: '软膜', [sheets.眼膜]: '眼膜' };
+export const originalSheet = sheets[defaultCategory] ?? Object.values(sheets)[0];
 export const isTriggerSheet = sheetId => Object.hasOwn(activeSheets, sheetId);
 const registrationColumns = 'A:U';
 
@@ -57,6 +56,7 @@ export function clearRegistrationCache() {
 
 function feishuArgs(method, endpoint, data, params) {
   const args = ['api', method, endpoint, '--as', 'bot'];
+  if (feishuProfile) args.push('--profile', feishuProfile);
   if (data !== undefined) args.push('--data', JSON.stringify(data));
   if (params !== undefined) args.push('--params', JSON.stringify(params));
   return args;
@@ -110,8 +110,10 @@ async function feishuAsync(method, endpoint, data, params) {
   }
 }
 
+const prefixRegex = categoryPrefixPattern(categories);
+
 export function registrationName(title) {
-  return String(title ?? '').trim().replace(/^(?:抛光|软膜|眼膜|泥膜)[-‐‑–—]\s*/, '').replace(/\s+/g, ' ');
+  return String(title ?? '').trim().replace(prefixRegex, '').replace(/\s+/g, ' ');
 }
 
 export function videoIdFrom(value) {
@@ -188,7 +190,7 @@ export function parseRegistrationTable(values) {
       if (!hasName && !hasNumericVideoId) return [];
       const name = hasName ? (typeof rawName === 'string' ? rawName : String(rawName)) : '';
       const sequence = row[0];
-      const category = categoryIndex < 0 ? '抛光' : String(cellText(row[categoryIndex]) ?? '').trim();
+      const category = categoryIndex < 0 ? defaultCategory : String(cellText(row[categoryIndex]) ?? '').trim();
       const publicationMode = modeIndex >= 0 ? String(row[modeIndex] ?? '').trim() : '创建星图';
       const rawStatusCell = row[statusIndex] || '';
       const projected = unifiedStatus ? projectUnifiedLifecycleCell(rawStatusCell) : { status: rawStatusCell };
@@ -469,7 +471,9 @@ function parseVideoTitleRows(meta, fetchRows, category) {
   const [titleSheet] = candidates;
   return { titleSheet, parse(rows) {
     const headers = rows?.[0] ?? [];
-    const names = titleSheet.title === 'Sheet2' && category === '抛光' ? ['标题终版', '标题', '抛光标题'] : [category + '标题'];
+    const names = titleSheet.title === 'Sheet2' && category === defaultCategory
+      ? ['标题终版', '标题', category + '标题']
+      : [category + '标题'];
     const column = headers.findIndex(header => names.includes(header?.trim()));
     if (column < 0) throw new Error(`标题库缺少「${category}标题」列`);
     const unique = new Map();
@@ -485,7 +489,7 @@ function parseVideoTitleRows(meta, fetchRows, category) {
   } };
 }
 
-export function readVideoTitles(category = '抛光', request = feishu) {
+export function readVideoTitles(category = defaultCategory, request = feishu) {
   if (request === feishu) {
     const cached = titlesCache.get(category);
     if (cached && cached.expiresAt > Date.now()) return cached.pool;
@@ -498,7 +502,7 @@ export function readVideoTitles(category = '抛光', request = feishu) {
   return pool;
 }
 
-export async function readVideoTitlesAsync(category = '抛光', request = feishuAsync) {
+export async function readVideoTitlesAsync(category = defaultCategory, request = feishuAsync) {
   if (request === feishuAsync) {
     const cached = titlesCache.get(category);
     if (cached && cached.expiresAt > Date.now()) return cached.pool;
@@ -513,11 +517,12 @@ export async function readVideoTitlesAsync(category = '抛光', request = feishu
 
 export function findSameRegistration(rows, identity) {
   const expectedName = identity.name ?? '';
+  const expectedVideoId = String(identity.videoId ?? '').trim();
   let matches = rows.filter(row => sameSheet(row, identity) && row.sequence === identity.sequence &&
-    String(row.videoId) === identity.videoId?.trim() && (row.name ?? '') === expectedName);
+    String(row.videoId).trim() === expectedVideoId && (row.name ?? '') === expectedName);
   if (matches.length === 0 && identity.sequence === null) {
     matches = rows.filter(row => sameSheet(row, identity) && row.sequence !== null &&
-      String(row.videoId) === identity.videoId?.trim() && (row.name ?? '') === expectedName);
+      String(row.videoId).trim() === expectedVideoId && (row.name ?? '') === expectedName);
   }
   if (matches.length !== 1) {
     throw new Error('飞书行身份已变化或重复，请先核对该条素材的登记记录');
@@ -634,7 +639,7 @@ export function waitsForTaskId(row) {
   return !row.status && ['', '已有星图'].includes(row.publicationMode) && !row.taskId;
 }
 
-const localLedgerDir = fileURLToPath(new URL('./.xingtu-local', import.meta.url));
+const localLedgerDir = activeStateDirectory;
 
 function historicallyUsedTasksByCategory() {
   const used = new Map();
@@ -717,8 +722,9 @@ async function verifyWriteAsync(read, matches, errorMessage) {
 }
 
 function buildShareAssignments(identity, taskId, tables, usedByCategory) {
-  const targets = Object.entries({ ...activeSheets, [sheets.泥膜]: '泥膜' })
-    .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
+  const targets = shareTasksAcrossSheets
+    ? Object.entries(shareableSheets).filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet))
+    : [];
   const assignments = targets.flatMap(([sheet, category]) => {
     const table = tables.get(sheet);
     if (!table?.length) throw new Error(category + '投放表没有返回登记区');
@@ -742,8 +748,10 @@ function buildShareAssignments(identity, taskId, tables, usedByCategory) {
 }
 
 function shareCreatedTask(identity, taskId) {
-  const targets = Object.entries({ ...activeSheets, [sheets.泥膜]: '泥膜' })
+  if (!shareTasksAcrossSheets) return;
+  const targets = Object.entries(shareableSheets)
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
+  if (!targets.length) return;
   const tables = readBatchRanges(targets.map(([sheet]) => sheet + '!' + registrationColumns));
   const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables, historicallyUsedTasksByCategory());
   if (!assignments.length) return;
@@ -752,8 +760,10 @@ function shareCreatedTask(identity, taskId) {
 }
 
 async function shareCreatedTaskAsync(identity, taskId) {
-  const targets = Object.entries({ ...activeSheets, [sheets.泥膜]: '泥膜' })
+  if (!shareTasksAcrossSheets) return;
+  const targets = Object.entries(shareableSheets)
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
+  if (!targets.length) return;
   const tables = await readBatchRangesAsync(targets.map(([sheet]) => sheet + '!' + registrationColumns));
   const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables, historicallyUsedTasksByCategory());
   if (!assignments.length) return;

@@ -21,6 +21,30 @@
 
 「创建星图」另需该品类确认的旧单 `templateId`（文本）和 `templateName`，可用 `requiredIds` 列出表单需要核对的业务 ID。「已有星图」直接使用投放表任务 ID。成片名称统一以红魔方唯一成片 ID 为准：飞书登记表若少填、漏填（留空）成片名称或存在轻微字词差异，在成片 ID 本表唯一的前提下自动将红魔方标准名称同步回填至飞书并继续办理。两种流程均优先用指定标题，缺省时只取同品类标题列；新三类的纯文案沿用原文，带话题的文案逐个选中话题。
 
+## 多品牌独立接入（全新广告主主体 + 全新飞书工作簿）
+
+项目已将「流程引擎」与「品牌业务画像（Brand Profile）」完全解耦。不传 `--brand` 时默认加载 `zaowuzhe`（造物者）并沿用原状态目录；接入新品牌或新广告主主体时无需修改代码：
+
+1. **生成新品牌配置与独立状态目录**：
+   ```sh
+   node ops/init-brand.mjs new-brand --name "新品牌名称" --categories "洁面,面霜"
+   ```
+   该命令会在 `~/.local/state/xingtu-sheet/brands/new-brand.json` 生成配置模板（参考 [`config/brands/brand.example.json`](config/brands/brand.example.json)），并建立完全隔离的状态账本 `~/.local/state/xingtu-sheet/brands-state/new-brand/`（独立 `receipt.json`、队列与写锁，可与现有品牌并行常驻互不串单）。
+2. **填写新品牌参数并体检**：
+   在生成的 JSON 中填入新广告主公司全称（`customer.companyName`）、广告主星图 ID（`customer.accountId`）、Ego 客户空间名（`customer.space`）、千川推送账户列表（`qianchuanAccountIds`）、新飞书表格 Token（`workbook.token`，跨租户可配 `feishuProfile`）及各品类子表/达人/模板单，随后运行：
+   ```sh
+   node ops/doctor.mjs --brand new-brand --feishu
+   ```
+3. **按品牌部署独立运行目录、运行或生成常驻规则**：
+   所有入口均支持 `--brand <品牌标识>` 或环境变量 `XINGTU_BRAND=<品牌标识>`（`ego-browser nodejs` 内联脚本支持 `globalThis.__XINGTU_BRAND__ = "new-brand"` 或直接从已部署的品牌独立运行目录加载）：
+   ```sh
+   node deploy-sheet-trigger.mjs --brand new-brand
+   node workflow.mjs --brand new-brand status
+   node sheet-trigger.mjs --brand new-brand
+   node publication-review.mjs --brand new-brand
+   node ops/render-rules.mjs --brand new-brand
+   ```
+
 ## 单独准备客户发布表单
 
 使用 Ego Lite 的星图客户账号，从品类配置的旧任务「再来一单」，按模板填写并检查表单。脚本停在费用区，供人工审阅，并记录飞书取名、打开表单、填写核对及全程用时。

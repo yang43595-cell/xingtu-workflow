@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { closeSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { escapeRegex } from '../../../../config/brand.mjs';
+import { categories } from '../../../../category.mjs';
 import { readSheetTriggers, registrationName, videoIdFrom } from '../../../../registration.mjs';
 
 const sDriveSource = 'http://192.168.110.60:9992/webdav2/liuyang/';
@@ -47,7 +49,10 @@ export function lookupVideo(taskTitle) {
     throw new Error('请提供完整的星图任务名称');
   }
 
-  const category = taskTitle.trim().match(/^(抛光|软膜|眼膜|泥膜)[-‐‑–—]/)?.[1];
+  const prefixMatch = categories.length
+    ? taskTitle.trim().match(new RegExp(`^(${categories.map(escapeRegex).join('|')})[-‐‑–—]`))
+    : null;
+  const category = prefixMatch?.[1];
   const matches = readSheetTriggers().filter(row => (!category || row.category === category) && registrationName(row.name) === registrationName(taskTitle));
   if (matches.length !== 1) {
     throw new Error('飞书登记表中未找到唯一同名记录');

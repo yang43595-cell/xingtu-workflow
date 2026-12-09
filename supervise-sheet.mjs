@@ -13,7 +13,7 @@ if (child.status === 0 && !child.error) {
 } else {
   const context = JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT, 'utf8'));
   const reason = child.error?.code ?? child.signal ?? `退出码 ${child.status}`;
-  const events = context.events.filter(e => e.source === 'xingtu-sheet' && e.type === 'order.requested').map(e => ({
+  const events = context.events.filter(e => /^xingtu-sheet(?:-|$)/.test(e.source ?? '') && e.type === 'order.requested').map(e => ({
     id: e.id + '-runner-review', type: 'order.needs-review', subject: e.subject,
     summary: '星图执行程序异常退出，需核对本轮订单',
     detail: JSON.stringify({ requestId: e.id, reason, action: '核对本轮主单、并行单及最后回执。确认提交状态后再续办。' }),

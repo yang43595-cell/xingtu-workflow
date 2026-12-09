@@ -1,4 +1,4 @@
-import { accountFor } from './category.mjs';
+import { accountFor, customerAccount, pricingFor, qianchuanAccountsFor } from './category.mjs';
 import { button, check, customerDetailPath, draftFingerprint, ensureCustomerSession, exactText, hasPath, managedPage,
   openCreatorTask, openDetail, readCustomerTask, recoverTabs, snapshot, taskListPath, visible, xingtuOrigin } from './browser.mjs';
 import { fillQianchuanAccounts, prepareTaskForm, verifyQianchuanAccounts } from './task-form.mjs';
@@ -86,9 +86,11 @@ async function findPublishedTask(task, title, knownId, lookup, verifyAccount = f
         await ensureCustomerSession(page, xingtuOrigin + taskListPath);
         await page.waitForSelector(listSearch, visible);
       }
-      if (verifyAccount) {
-        await page.waitForFunction(() => (document.body.textContent || document.body.innerText).includes('沃虎星图-厦门植之物商贸有限公司') &&
-          /\b1783082009904138\b/.test(document.body.textContent || document.body.innerText), undefined, { timeout: visible.timeout });
+      if (verifyAccount && customerAccount.companyName && customerAccount.accountId) {
+        await page.waitForFunction(({ companyName, accountId }) => {
+          const text = document.body.textContent || document.body.innerText;
+          return text.includes(companyName) && new RegExp(`\\b${accountId}\\b`).test(text);
+        }, { companyName: customerAccount.companyName, accountId: String(customerAccount.accountId) }, { timeout: visible.timeout });
       }
       await page.waitForFunction(() => /任务ID\s*[：:]\s*\d+|暂无任务/.test(document.body.textContent || document.body.innerText), undefined, { timeout: visible.timeout });
       const query = searchQueryForTitle(title);
@@ -118,8 +120,12 @@ async function findPublishedTask(task, title, knownId, lookup, verifyAccount = f
   const page = lookup ?? await openDetail(task, customerUrl(knownId), () => false);
   if (lookup) await page.goto(customerUrl(knownId).href);
   const detail = await readCustomerTask(page, title, knownId);
-  check(/text "一口价范围"[\s\S]{0,450}text "300"[\s\S]{0,230}text "301"/.test(detail.contents) &&
-    /text "10,000"\s+text "任务总预算"/.test(detail.contents) &&
+  const pricing = pricingFor();
+  const budgetComma = pricing.budget.toLocaleString('en-US');
+  const pricePattern = new RegExp(`text "一口价范围"[\\s\\S]{0,450}text "${pricing.price}"[\\s\\S]{0,230}text "${pricing.maxPrice}"`);
+  const budgetPattern = new RegExp(`text "${budgetComma.replace(/,/g, ',')}"\\s+text "任务总预算"`);
+  check(pricePattern.test(detail.contents) &&
+    budgetPattern.test(detail.contents) &&
     !/text "(?:已取消|任务已取消|已取消任务|任务已终止|草稿)"/.test(detail.contents), '同名任务的预算、报价或发布状态待核对');
   return { taskId: knownId, title, status: '已发布' };
 }
@@ -150,7 +156,10 @@ export async function prepareCustomerTask(task, record, { discardFailedForm = fa
     const lookupPage = reference ?? reserved?.lookup;
     const formPage = reference ?? reserved?.form;
     const existing = await findPublishedTask(task, record.taskTitle, knownTask, lookupPage);
-    if (existing) return { status: 'existing-task', name: existing.title, taskId: existing.taskId, budget: 10000, minimum: 300, maximum: 301 };
+    if (existing) {
+      const pricing = pricingFor(record.identity);
+      return { status: 'existing-task', name: existing.title, taskId: existing.taskId, budget: pricing.budget, minimum: pricing.price, maximum: pricing.maxPrice };
+    }
     const form = await prepareTaskForm(task, { name: record.taskTitle, category: record.identity.category,
       registrationRow: record.row, discardFailedForm, formPage,
       alreadyOnTaskList: Boolean(!knownTask && lookupPage && lookupPage === formPage) });
@@ -239,25 +248,44 @@ export async function publishCustomerTask(task, record, { commit, beforeCommit, 
     }
     if (existing) return existing;
   }
-  const valid = await page.evaluate(({ title, budgetSelector }) => {
+  const pricing = pricingFor(record.identity);
+  const serviceFee = Math.round(pricing.budget * 0.05);
+  const totalAmount = pricing.budget + serviceFee;
+  const formatMoney = num => num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const valid = await page.evaluate(({ title, budgetSelector, budgetStr, prices, companyName, accountId, budgetMoney, feeMoney, totalMoney }) => {
     const text = document.body.innerText;
     const inputs = [...document.querySelectorAll('input')];
+    const esc = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const accountOk = (!companyName || text.includes(companyName)) &&
+      (!accountId || new RegExp(`\\b${esc(accountId)}\\b`).test(text));
     return inputs.filter(input => input.value === title).length === 2 &&
-      document.querySelector(budgetSelector)?.value === '10000' &&
-      ['300', '301'].every(price => inputs.some(input => input.value === price)) &&
-      text.includes('沃虎星图-厦门植之物商贸有限公司') && /\b1783082009904138\b/.test(text) &&
-      /任务金额\s*[￥¥]?\s*10,000\.00/.test(text) && /平台服务费\s*[￥¥]?\s*500\.00/.test(text) &&
-      /总计\s*[￥¥]?\s*10,500\.00/.test(text);
-  }, { title, budgetSelector });
-  check(valid, '发布前未核实客户账号、两个任务名称、报价或合计 ¥10,500');
-  if (commit || previous && !freshForm) await fillQianchuanAccounts(page);
+      document.querySelector(budgetSelector)?.value === budgetStr &&
+      prices.every(price => inputs.some(input => input.value === price)) &&
+      accountOk &&
+      new RegExp(`任务金额\\s*[￥¥]?\\s*${esc(budgetMoney)}`).test(text) &&
+      new RegExp(`平台服务费\\s*[￥¥]?\\s*${esc(feeMoney)}`).test(text) &&
+      new RegExp(`总计\\s*[￥¥]?\\s*${esc(totalMoney)}`).test(text);
+  }, {
+    title,
+    budgetSelector,
+    budgetStr: String(pricing.budget),
+    prices: [String(pricing.price), String(pricing.maxPrice)],
+    companyName: customerAccount.companyName ?? '',
+    accountId: String(customerAccount.accountId ?? ''),
+    budgetMoney: formatMoney(pricing.budget),
+    feeMoney: formatMoney(serviceFee),
+    totalMoney: formatMoney(totalAmount),
+  });
+  check(valid, `发布前未核实客户账号、两个任务名称、报价或合计 ¥${totalAmount.toLocaleString('en-US')}`);
+  const expectedQianchuan = qianchuanAccountsFor(record.identity);
+  if (commit || previous && !freshForm) await fillQianchuanAccounts(page, expectedQianchuan);
   const formSnapshot = await snapshot(page);
   const fees = formSnapshot.lastIndexOf('text "费用明细"');
   check(fees >= 0, '表单费用明细未显示');
   const controls = [...formSnapshot.slice(fees).matchAll(/^[ \t]+button \[ref=(\d+)[^\n]*\]\n[ \t]+text "发布任务"$/gm)];
   check(controls.length === 1, '未在已核对的表单中找到唯一的发布任务按钮');
-  if (!commit) return { status: '待确认', stage: 'task-published', title, total: 10500 };
-  await verifyQianchuanAccounts(page);
+  if (!commit) return { status: '待确认', stage: 'task-published', title, total: totalAmount };
+  await verifyQianchuanAccounts(page, expectedQianchuan);
   const publishControls = await page.evaluate(() => [...document.querySelectorAll('button.next-step')]
     .filter(control => control.getClientRects().length && control.innerText.trim() === '发布任务' && !control.disabled).length);
   await beforeCommit();
@@ -291,7 +319,7 @@ export async function publishCustomerTask(task, record, { commit, beforeCommit, 
   return { title, taskId: verified.taskId, status: '已发布' };
 }
 
-export function orderRow({ name, id, mark = false, requireOrdered = false }) {
+export function orderRow({ name, id, mark = false, requireOrdered = false, expectedPrice = 300 }) {
   const visible = element => element.getClientRects().length > 0;
   const people = [...document.querySelectorAll('tbody tr')].filter(row => visible(row) &&
     row.innerText.split('\n').some(line => line.trim() === name) &&
@@ -321,7 +349,7 @@ export function orderRow({ name, id, mark = false, requireOrdered = false }) {
   const priceColumns = [...headers[0].classList].filter(value => /_column_\d+$/.test(value));
   const prices = related.flatMap(row => [...row.cells]).filter(cell => visible(cell) && !cell.classList.contains('is-hidden') &&
     priceColumns.some(column => cell.classList.contains(column)));
-  if (prices.length !== 1 || Number(prices[0].innerText.trim().replace(/[￥¥,]/g, '')) !== 300) return null;
+  if (prices.length !== 1 || Number(prices[0].innerText.trim().replace(/[￥¥,]/g, '')) !== expectedPrice) return null;
   if (requireOrdered) return ordered ? { ordered } : null;
   const buttons = actions.filter(action => action.innerText.trim() === '下单' && !action.disabled);
   const canOrder = !ordered && buttons.length === 1;
@@ -372,7 +400,8 @@ export async function orderFromCustomer(task, record, { commit, beforeCommit, cl
   const page = await openDetail(task, customerUrl(taskId), () => false);
   await readCustomerTask(page, record.taskTitle, taskId);
   const { creator: creatorName, creatorId } = accountFor(record.identity);
-  const target = { name: creatorName, id: creatorId };
+  const expectedPrice = pricingFor(record.identity).price;
+  const target = { name: creatorName, id: creatorId, expectedPrice };
   if (commit || isPending || (await snapshot(page)).includes('dialog "下单"')) {
     await page.reload();
     await readCustomerTask(page, record.taskTitle, taskId);
@@ -387,7 +416,7 @@ export async function orderFromCustomer(task, record, { commit, beforeCommit, cl
   let row = await findOrderRow(page, target, { mark: !isPending });
   check(row, '客户页面未核实唯一的目标达人、报价或下单状态');
   let deliveryDate = record.pending?.attempt?.deliveryDate;
-  const receipt = () => ({ taskId, creator: creatorName, price: 300, deliveryDate, status: '已下单' });
+  const receipt = () => ({ taskId, creator: creatorName, price: expectedPrice, deliveryDate, status: '已下单' });
   if (row.ordered) {
     if (!deliveryDate) {
       const creatorPage = await openCreatorTask(await getCreatorSpace(), taskId, record.taskTitle, creatorName);
@@ -405,12 +434,12 @@ export async function orderFromCustomer(task, record, { commit, beforeCommit, cl
     row = await findOrderRow(page, target, { mark: true });
     check(row && !row.ordered && row.canOrder, '重新标记目标达人下单按钮未通过');
   }
-  check(row.canOrder, '打开下单弹窗前未核实目标达人和 300 元报价');
+  check(row.canOrder, `打开下单弹窗前未核实目标达人和 ${expectedPrice} 元报价`);
   await page.click(`[data-xingtu-order-target="${creatorId}"]`, { label: '打开目标达人下单' });
   await page.waitForSelector(button('立即下单'), visible);
   deliveryDate = (await snapshot(page)).match(/dialog "下单"[\s\S]*?text "交付截止日期"[\s\S]*?textbox [^\n]+\n\s*text "(\d{4}-\d{2}-\d{2})"/)?.[1];
   check(deliveryDate, '下单弹窗的交付截止日待核对');
-  if (!commit) return { status: '待确认', stage: 'ordered', taskId, creator: creatorName, price: 300, deliveryDate };
+  if (!commit) return { status: '待确认', stage: 'ordered', taskId, creator: creatorName, price: expectedPrice, deliveryDate };
   await withWrite(async () => {
     check(hasPath(await page.url(), xingtuOrigin, customerDetailPath + taskId), '下单提交前页面已离开本单');
     await beforeCommit({ deliveryDate });

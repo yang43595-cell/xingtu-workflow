@@ -1,0 +1,42 @@
+{
+  "brandId": "example-brand",
+  "brandName": "替换为星图表单中显示的商品品牌名",
+  "defaultCategory": "主力品",
+  "customer": {
+    "companyName": "替换为新广告主星图右上角主体全称（如：某某商贸有限公司）",
+    "accountId": "1783000000000000",
+    "space": "星图新品牌广告主",
+    "profileName": "星图新品牌广告主",
+    "aliases": []
+  },
+  "qianchuanAccountIds": [
+    "1771000000000000"
+  ],
+  "pricing": {
+    "budget": 10000,
+    "price": 300,
+    "maxPrice": 301
+  },
+  "workbook": {
+    "token": "替换为新品牌飞书电子表格Token",
+    "feishuProfile": "",
+    "shareTasksAcrossSheets": true
+  },
+  "categories": {
+    "主力品": {
+      "sheetId": "替换为飞书子表sheetId",
+      "active": true,
+      "shareTasks": true,
+      "creator": "替换为达人号平台完整昵称",
+      "creatorId": "7714000000000000000",
+      "space": "星图主力品达人",
+      "profileName": "星图主力品达人",
+      "templateId": "7715000000000000000",
+      "templateName": "主力品-预先在星图建好的一单标准招募模板完整名称",
+      "requiredIds": [],
+      "triggerAdminId": "",
+      "defaultCaption": "",
+      "defaultTopics": ["#护肤"]
+    }
+  }
+}

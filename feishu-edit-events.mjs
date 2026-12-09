@@ -1,13 +1,16 @@
+import { activeBrandId, activeStateDirectory, defaultBrandId } from './config/brand.mjs';
 import { executable } from './config/machine.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { workbookToken } from './registration.mjs';
 
 export const workbookEditType = 'drive.file.edit_v1';
-const workbookRefreshRule = '响应飞书星图文件编辑';
-const defaultWorkerPath = fileURLToPath(new URL('./.xingtu-local/sheet-trigger.json.worker', import.meta.url));
+const workbookRefreshRule = activeBrandId === defaultBrandId
+  ? '响应飞书星图文件编辑'
+  : `响应飞书星图文件编辑-${activeBrandId}`;
+const defaultWorkerPath = join(activeStateDirectory, 'sheet-trigger.json.worker');
 const execute = promisify(execFile);
 
 function processAlive(pid) {

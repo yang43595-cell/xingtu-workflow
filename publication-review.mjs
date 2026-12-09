@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { activeBrandId, activeStateDirectory, extractBrandFromArgs } from './config/brand.mjs';
 import { executable } from './config/machine.mjs';
-import { accountFor, categoryOf } from './category.mjs';
+import { accountFor, categoryOf, defaultCategory } from './category.mjs';
 import { customerSpace, openOrderSpace, orderPages } from './browser.mjs';
 import { confirmCustomerTaskDeliveries } from './customer-actions.mjs';
 import {
@@ -17,7 +19,7 @@ import {
 } from './registration.mjs';
 import { readPublicationReceipts } from './workflow.mjs';
 
-const auditPath = fileURLToPath(new URL('./.xingtu-local/publication-review.json', import.meta.url));
+const auditPath = join(activeStateDirectory, 'publication-review.json');
 export const terminalAuditStatus = /^(已完成|已结算|已结束)$/;
 export const rejectedRecheckIntervalMs = 60 * 60 * 1000;
 export const rejectedRecheckWindowMs = 7 * 24 * 60 * 60 * 1000;
@@ -296,7 +298,7 @@ export async function auditPublicationReview({ target, path = auditPath, rows, r
   try {
     if (!inspect) {
       const parent = accountFor(record.identity).space;
-      const spaceName = `星图巡检-${record.identity.category ?? '抛光'}-${record.publication.receipt.orderId}`;
+      const spaceName = `星图巡检-${record.identity.category ?? defaultCategory}-${record.publication.receipt.orderId}`;
       reviewSpace = await openOrder(spaceName, parent, { create: true });
       const pages = orderPages(reviewSpace);
       inspect = () => inspectPages(pages, record, {
@@ -552,14 +554,17 @@ export async function auditPublicationReviewBatch({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const forceAll = process.argv.includes('--all');
-  const batchArg = process.argv.find(arg => arg.startsWith('--batch='));
+  const cliArgs = extractBrandFromArgs(process.argv.slice(2)).argv;
+  const forceAll = cliArgs.includes('--all');
+  const batchArg = cliArgs.find(arg => arg.startsWith('--batch='));
   const batchSize = forceAll ? Infinity : (batchArg ? Number(batchArg.split('=')[1]) : 18);
   const marker = 'XINGTU_BATCH_AUDIT=';
-  const script = `const { auditPublicationReviewBatch } = await import(${JSON.stringify(import.meta.url)});\n` +
+  const script = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
+    `const { auditPublicationReviewBatch } = await import(${JSON.stringify(import.meta.url)});\n` +
     `console.log(${JSON.stringify(marker)} + JSON.stringify(await auditPublicationReviewBatch({ forceAll: ${JSON.stringify(forceAll)}, batchSize: ${forceAll ? 'Infinity' : JSON.stringify(batchSize)} })));`;
   const runner = spawnSync(executable('browser'), ['nodejs', '-e', script], {
     encoding: 'utf8',
+    env: { ...process.env, XINGTU_BRAND: activeBrandId },
     timeout: forceAll ? 600_000 : 120_000,
     maxBuffer: 4 * 1024 * 1024,
   });

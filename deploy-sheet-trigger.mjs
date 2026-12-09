@@ -1,4 +1,5 @@
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { brandStateDirectory, defaultBrandId, extractBrandFromArgs, runtimeDirectoryForBrand, sanitizeBrandId } from './config/brand.mjs';
 import { runtimeDirectory, stateDirectory } from './config/machine.mjs';
 import { runtimeFiles } from './ops/files.mjs';
 import { dirname, join, resolve } from 'node:path';
@@ -81,42 +82,60 @@ function linkProjectState(projectState, state, stateExisted) {
 
 export function deploySheetTrigger({
   project = fileURLToPath(new URL('./', import.meta.url)), runtime = runtimeDirectory,
-  state = stateDirectory, files = runtimeFiles,
+  state = stateDirectory, files = runtimeFiles, brandId = defaultBrandId,
 } = {}) {
+  const cleanBrand = sanitizeBrandId(brandId);
+  const isDefault = cleanBrand === defaultBrandId;
+  const targetRuntime = isDefault ? runtime : runtimeDirectoryForBrand(runtime, cleanBrand);
+  const targetState = isDefault ? state : brandStateDirectory(state, cleanBrand);
   const projectState = join(project, '.xingtu-local');
-  const runtimeState = join(runtime, '.xingtu-local');
-  assertIdle(projectState);
-  assertIdle(state);
+  const runtimeState = join(targetRuntime, '.xingtu-local');
 
-  const stateEntry = entry(state);
+  if (isDefault) assertIdle(projectState);
+  else assertIdle(runtimeState);
+  assertIdle(targetState);
+
+  const stateEntry = entry(targetState);
   if (stateEntry && !stateEntry.isDirectory()) throw new Error('目标回执目录已有数据，请先核对现有回执');
-  mkdirSync(state, { recursive: true, mode: 0o700 });
-  linkProjectState(projectState, state, Boolean(stateEntry));
+  mkdirSync(targetState, { recursive: true, mode: 0o700 });
+  if (isDefault) {
+    linkProjectState(projectState, targetState, Boolean(stateEntry));
+  } else if (!entry(projectState)) {
+    const rootExisted = Boolean(entry(state));
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    linkProjectState(projectState, state, rootExisted);
+  }
 
-  mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  mkdirSync(targetRuntime, { recursive: true, mode: 0o700 });
   const runtimeEntry = entry(runtimeState);
   if (runtimeEntry) {
-    if (!runtimeEntry.isSymbolicLink() || !sameLocation(runtimeState, state)) {
+    if (!runtimeEntry.isSymbolicLink() || !sameLocation(runtimeState, targetState)) {
       throw new Error('后台运行目录已有另一份回执');
     }
   } else {
-    symlinkSync(state, runtimeState);
+    symlinkSync(targetState, runtimeState);
+  }
+
+  if (!isDefault) {
+    writeFileSync(join(targetRuntime, '.xingtu-brand'), `${cleanBrand}\n`, { mode: 0o600 });
   }
 
   for (const file of files) {
-    const target = join(runtime, file);
+    const target = join(targetRuntime, file);
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     const staging = `${target}.${process.pid}.tmp`;
     copyFileSync(join(project, file), staging);
     renameSync(staging, target);
   }
-  return runtime;
+  return targetRuntime;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const project = fileURLToPath(new URL('./', import.meta.url));
-  const installRoot = process.argv[2] ? resolve(process.argv[2]) : undefined;
+  const { brandId, argv } = extractBrandFromArgs(process.argv.slice(2));
+  const targetBrand = brandId ?? defaultBrandId;
+  const installRoot = argv[0] ? resolve(argv[0]) : undefined;
   const runtime = installRoot ? join(installRoot, 'runtime') : runtimeDirectory;
   const state = installRoot ? join(installRoot, 'state') : stateDirectory;
-  console.log(`星图触发运行文件已同步：${deploySheetTrigger({ project, runtime, state })}`);
+  console.log(`星图触发运行文件已同步：${deploySheetTrigger({ project, runtime, state, brandId: targetBrand })}`);
 }

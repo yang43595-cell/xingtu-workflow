@@ -1,8 +1,9 @@
-import { sheets } from './config/workbook.mjs';
+import { activeStateDirectory } from './config/brand.mjs';
+import { categories } from './category.mjs';
 import { executable, uploadDirectory } from './config/machine.mjs';
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, unlinkSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { isTriggerSheet, originalSheet, videoIdFrom } from './registration.mjs';
@@ -10,7 +11,8 @@ import { isTriggerSheet, originalSheet, videoIdFrom } from './registration.mjs';
 const exec = promisify(execFile);
 const downloader = fileURLToPath(new URL('./source-api.py', import.meta.url));
 const directory = uploadDirectory;
-const previousDirectory = fileURLToPath(new URL('./.xingtu-local/api-media', import.meta.url));
+const previousDirectory = join(activeStateDirectory, 'api-media');
+const pythonEnv = () => ({ ...process.env, XINGTU_CATEGORY_PREFIXES: categories.join(',') });
 
 export function resolveApiSource(receipt, storageDirectory) {
   const videoId = videoIdFrom(receipt.videoId);
@@ -41,7 +43,7 @@ export async function resolveApiVideoByName(name, maxPages = 15) {
   try {
     const { stdout } = await exec(executable('python'), [
       '-B', downloader, '--resolve-by-name', name.trim(), String(maxPages),
-    ], { timeout: 30_000, maxBuffer: 64 * 1024 });
+    ], { timeout: 30_000, maxBuffer: 64 * 1024, env: pythonEnv() });
     const parsed = JSON.parse(stdout);
     return /^\d+$/.test(parsed?.videoId ?? '') ? parsed : null;
   } catch {
@@ -57,7 +59,7 @@ export async function verifyApiSource(record) {
   try {
     const { stdout } = await exec(executable('python'), [
       '-B', downloader, '--verify-only', videoId, name ?? '', allowNameCorrection ? '1' : '0',
-    ], { timeout: 45_000, maxBuffer: 64 * 1024 });
+    ], { timeout: 45_000, maxBuffer: 64 * 1024, env: pythonEnv() });
     result = JSON.parse(stdout);
   } catch (error) {
     throw formatApiError(error, '红魔方 API 原片预检未完成，请核对后台运行环境后续办');
@@ -80,7 +82,7 @@ export async function fetchApiSource(record, { signal } = {}) {
   let result;
   try {
     const { stdout } = await exec(executable('python'), ['-B', downloader, videoId, name ?? '',
-      allowNameCorrection ? '1' : '0', directory], { timeout: 8 * 60_000, maxBuffer: 64 * 1024, signal });
+      allowNameCorrection ? '1' : '0', directory], { timeout: 8 * 60_000, maxBuffer: 64 * 1024, signal, env: pythonEnv() });
     result = JSON.parse(stdout);
   } catch (error) {
     if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
@@ -110,7 +112,7 @@ export async function ensureApiSourceFile(receipt, record, { signal } = {}) {
       const { stdout } = await exec(executable('python'), [
         '-B', downloader, '--download-url', videoId,
         receipt.apiMedia.url, receipt.apiMedia.extension, String(receipt.apiMedia.bytes), directory,
-      ], { timeout: 8 * 60_000, maxBuffer: 64 * 1024, signal });
+      ], { timeout: 8 * 60_000, maxBuffer: 64 * 1024, signal, env: pythonEnv() });
       const downloaded = JSON.parse(stdout);
       if (downloaded.videoId === videoId) {
         const upgraded = {

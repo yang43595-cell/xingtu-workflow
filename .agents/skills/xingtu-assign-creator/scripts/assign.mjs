@@ -1,5 +1,5 @@
 import { customerOrderSpaceFor, customerSpace, ensureCustomerSession, openOrderSpace } from '../../../../browser.mjs';
-import { accountFor } from '../../../../category.mjs';
+import { accountFor, defaultCategory } from '../../../../category.mjs';
 const origin = 'https://www.xingtu.cn';
 const detailPath = '/ad/creator/recruitment/detail/';
 const listPath = '/ad/creator/user/task/management';
@@ -181,7 +181,7 @@ export async function prepareWithInvitationRecovery(page, options, run = prepare
   }
 }
 
-export async function prepareCreatorAssignment({ taskId, expectedTitle, creator, category = '抛光',
+export async function prepareCreatorAssignment({ taskId, expectedTitle, creator, category = defaultCategory,
   submit = false, verifyOnly = false, freshTask = false, beforeCommit, withWrite } = {}, managedTask) {
   if (typeof taskId !== 'string' || !/^\d+$/.test(taskId)) throw new Error('请传入字符串形式的星图任务 ID');
   const account = accountFor({ category });
