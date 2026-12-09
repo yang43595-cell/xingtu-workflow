@@ -315,7 +315,11 @@ test('正常勾选走命令，只有异常事件路由 Codex', () => {
   const [review] = rulesFor('order.needs-review');
   assert.equal(rulesFor('order.needs-review').length, 1);
   assert.equal(config.agents[review.to].use, 'codex');
+  assert.equal(config.agents[review.to].model, 'gpt-6.1-terra');
   assert.equal(config.agents[review.to].access, 'read');
+  assert.ok(review.emits.types.includes('order.resume-reviewed'));
+  const [recovery] = rulesFor('order.resume-reviewed');
+  assert.ok(config.agents[recovery.to].command.includes('resume-reviewed'));
 });
 
 test('业务脚本无法加载时，独立进程仍向异常核对规则发出原请求', context => {
@@ -356,6 +360,36 @@ test('已下单的窗口超时保留原勾选，跨轮最多延后两次，随�
   assert.equal((await trigger.processRequest(last.id)).review.type, 'order.needs-review');
   assert.deepEqual(trigger.watch(), []);
 });
+
+for (const [category, sheetId] of [['抛光', originalSheet], ['软膜', '2VfYKk'], ['眼膜', '2VfYKl']]) {
+  test(`${category}异常续跑绑定原失败回执，重复异常不再交 Codex 重新排队`, async context => {
+    const directory = mkdtempSync(join(tmpdir(), 'xingtu-reviewed-retry-'));
+    context.after(() => rmSync(directory, { recursive: true, force: true }));
+    const row = { row: 45, sequence: 44, videoId: '12345', name: '成片', publicationMode: '已有星图',
+      taskId: '7716543802500792329', category, sheetId, checked: true, aiGenerated: '否', status: '' };
+    const targets = { row: row.row, sheetId: row.sheetId, videoId: row.videoId };
+    const trigger = createSheetTrigger({ path: join(directory, 'requests'),
+      readRows: () => [{ ...row }], authorized: () => true, write: (_, result) => { row.result = result; },
+      run: async () => { throw new Error('page label not found: p3'); },
+      workflow: { execute: () => ({ next: 'video-ready', receipts: { ordered: { taskId: row.taskId } }, pending: null }) },
+    });
+    const [first] = trigger.watch();
+    const result = await trigger.processRequest(first.id);
+    const { recovery } = JSON.parse(result.review.detail);
+    assert.equal(recovery.reviewId, result.review.id);
+    assert.deepEqual(trigger.resumeReceived([{ ...targets, reviewId: 'wrong-review' }]).resumed, []);
+    const target = { ...targets, reviewId: recovery.reviewId };
+    row.checked = false;
+    assert.deepEqual(trigger.resumeReceived([target]).resumed, []);
+    row.checked = true;
+    assert.deepEqual(trigger.resumeReceived([target]).resumed, [target]);
+    assert.deepEqual(trigger.resumeReceived([target]).resumed, []);
+    const [resumed] = trigger.watch();
+    const retry = await trigger.processRequest(resumed.id);
+    assert.equal(JSON.parse(retry.review.detail).recovery, undefined);
+    assert.deepEqual(trigger.resumeReceived([target]).resumed, []);
+  });
+}
 
 test('两个品类在同一行登记相同素材时，勾选、授权和回写各走自己的子表', async context => {
   const directory = mkdtempSync(join(tmpdir(), 'xingtu-category-sheets-'));
@@ -580,7 +614,9 @@ test('空间临时满额时按同一行回执延后续办，取消勾选会取�
     const [event] = trigger.watch();
     const result = await trigger.processRequest(event.id);
     assert.match(result.status, new RegExp('页面暂满，' + minutes + ' 分钟'));
-    assert.equal(result.review, undefined);
+    const review = result.review && JSON.parse(result.review.detail);
+    assert.equal(Boolean(review), minutes === 15);
+    if (review) assert.equal(review.automaticRetry, true);
     assert.deepEqual(trigger.watch(), []);
     now += minutes * 60000;
   }
@@ -832,7 +868,7 @@ test('软膜、抛光和眼膜各占四个执行位，每个品类独立补单',
   assert.ok(rows.every(row => row.result === R.submitted));
 });
 
-test('弹窗遮挡、查重超时和关页按原勾选跨轮续办；真歧义才提示核对', async t => {
+test('持续页面超时在跨轮重试耗尽后交 Codex 核对', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'xingtu-page-timeout-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const row = { category: '软膜', sheetId: '2VfYKk', row: 66, sequence: 65,
@@ -845,9 +881,6 @@ test('弹窗遮挡、查重超时和关页按原勾选跨轮续办；真歧义�
   for (const [minutes, error] of [
     [1, 'page.click timed out after 3009ms: dialog intercepts pointer events'],
     [5, 'page.waitForFunction timed out after 15000ms'],
-    [15, 'page p102 was closed'],
-    [30, 'CDP request timed out: Target.activateTarget'],
-    [30, 'CDP request timed out: Target.activateTarget'],
   ]) {
     message = error;
     const [event] = trigger.watch();
@@ -858,9 +891,11 @@ test('弹窗遮挡、查重超时和关页按原勾选跨轮续办；真歧义�
     assert.deepEqual(trigger.watch(), []);
     time += minutes * 60000;
   }
-  message = '任务管理存在多个同名任务';
+  message = 'CDP request timed out: Target.activateTarget';
   const [event] = trigger.watch();
-  assert.equal((await trigger.processRequest(event.id)).review.type, 'order.needs-review');
+  const { review } = await trigger.processRequest(event.id);
+  assert.equal(review.type, 'order.needs-review');
+  assert.equal(JSON.parse(review.detail).recovery.action, 'resume');
   assert.deepEqual(trigger.watch(), []);
 });
 

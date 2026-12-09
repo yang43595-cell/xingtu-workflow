@@ -34,6 +34,17 @@
       "effort": "low",
       "timeout": 5,
       "access": "read"
+    },
+    "xingtu-sheet-recovery": {
+      "name": "按星图原勾选恢复订单",
+      "worker": "{worker}",
+      "use": "command",
+      "command": [
+        "node",
+        "{cwd}/sheet-trigger.mjs",
+        "resume-reviewed"
+      ],
+      "timeout": 2
     }
   },
   "rules": [
@@ -114,11 +125,26 @@
       },
       "to": "xingtu-sheet-review",
       "cwd": "{runtime}",
-      "prompt": "以事件 detail 的子表 ID、行号、成片 ID、步骤、提交状态和错误为起点。信息足够时直接报告具体卡点和安全续办条件。确需复核时，优先用本项目本机命令 XINGTU_SHEET_ID=子表ID node workflow.mjs status 行号，投稿阶段用 publish-status，并核对成片 ID。事件仅有行号或信息不足时，先用本机脚本按成片 ID 唯一定位子表；无法唯一定位就报告待核对。只读核查，沿用现有回执，不重放勾选或提交。",
+      "prompt": "逐条核对事件 detail 中的子表 ID、行号、成片 ID、步骤、提交状态和错误。适用于所有已接入自动触发的品类。事件带 recovery 时，按原单回执判断是否可续办：发布回执已保存但飞书 ID 同步失败，或可按已核对的阶段恢复页面、投稿入口及上传会话，且没有待确认的提交。可恢复时在 agent-autoloop 代码块的 events 中回传一条事件：id 为 recovery.reviewId 加 -resume，type 为 order.resume-reviewed，subject 沿用原事件，summary 为按同一原单续办，detail 为 JSON 字符串，精确复制原 detail 的 sheetId、row、videoId 并加 reviewId（取 recovery.reviewId）。可恢复单不提问也不发通知。事件有 automaticRetry 时，原单仍由脚本定时重查，核对具体依赖并仅报告确需介入的阻塞，不重新排队。缺少 recovery、已恢复过、身份不明、提交结果不明或需用户处理时不发恢复事件。需要复核时可执行 XINGTU_SHEET_ID=子表ID node workflow.mjs status 行号，投稿阶段用 publish-status，只读核查。其余确有阻塞的用 notice 报告；需本人扫码、授权或补资料时用 ask 并避免重复卡片。不要直接运行写入、浏览器提交或修改代码。",
+      "emits": {
+        "source": "xingtu-sheet",
+        "types": ["order.resume-reviewed"]
+      },
       "channels": [
         "desktop"
-      ],
-      "tell": "always"
+      ]
+    },
+    {
+      "name": "恢复已核对的星图订单",
+      "when": {
+        "source": "xingtu-sheet",
+        "types": ["order.resume-reviewed"]
+      },
+      "to": "xingtu-sheet-recovery",
+      "cwd": "{runtime}",
+      "prompt": "核对原勾选与失败回执后，重新排入原单队列。",
+      "channels": ["desktop"],
+      "tell": "never"
     }
   ]
 }

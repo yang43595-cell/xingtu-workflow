@@ -29,6 +29,7 @@ const workbookEndpoint = `/open-apis/sheets/v2/spreadsheets/${workbookToken}`;
 const valuesEndpoint = `${workbookEndpoint}/values`;
 export const originalSheet = sheets.抛光;
 const activeSheets = { [originalSheet]: '抛光', [sheets.软膜]: '软膜', [sheets.眼膜]: '眼膜' };
+export const isTriggerSheet = sheetId => Object.hasOwn(activeSheets, sheetId);
 const registrationColumns = 'A:U';
 
 export function sameSheet(a, b) {

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { customerOrderSpaceFor } from './browser.mjs';
 import { isXingtuQuietHours, nextXingtuOpenTime, wakeWorkbook } from './feishu-edit-events.mjs';
-import { findSameRegistration, readSheetTriggers, readSheetTriggersAsync, waitsForTaskId, sameSheet, readTriggerProtection, readTriggerProtectionAsync, claimedTrigger, finishedTrigger, triggerResults, videoIdFrom, writeProgressBatch, writeProgressBatchAsync, writeSheetTrigger, writeSheetTriggerAsync, isPostedPublicationStatus, isRejectedPublicationStatus, isTransientFeishuError } from './registration.mjs';
+import { findSameRegistration, readSheetTriggers, readSheetTriggersAsync, waitsForTaskId, sameSheet, readTriggerProtection, readTriggerProtectionAsync, claimedTrigger, finishedTrigger, triggerResults, videoIdFrom, writeProgressBatch, writeProgressBatchAsync, writeSheetTrigger, writeSheetTriggerAsync, isPostedPublicationStatus, isRejectedPublicationStatus, isTransientFeishuError, isTriggerSheet } from './registration.mjs';
 import { createOrderBrowserSession, runFromSheet } from './run-from-sheet.mjs';
 import { correctedEyeIdentity, createWorkflow } from './workflow.mjs';
 import { auditPublicationReviewBatch, hasDuePublicationReview } from './publication-review.mjs';
@@ -15,11 +15,17 @@ import { auditPublicationReviewBatch, hasDuePublicationReview } from './publicat
 const source = 'xingtu-sheet';
 const eventType = 'order.requested';
 const exceptionType = 'order.needs-review';
+const recoveryType = 'order.resume-reviewed';
 
 function exceptionEvent(requestId, row, videoId, detail) {
   const subject = /^\d+$/.test(videoId ?? '') ? `row-${row}-video-${videoId}` : `row-${row}`;
   return { id: `${requestId}-review`, type: exceptionType, subject,
     summary: `飞书星图第 ${row} 行未能自动办完，请按同单回执核对`, ...(detail ? { detail } : {}) };
+}
+
+function reportOrderException(request, row, detail) {
+  const { sheetId, category, videoId } = request.identity;
+  return exceptionEvent(request.event.id, row, videoId, JSON.stringify({ sheetId, category, row, videoId, ...detail }));
 }
 const queuePath = fileURLToPath(new URL('./.xingtu-local/sheet-trigger.json', import.meta.url));
 const allow = ['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready', 'posted'];
@@ -337,7 +343,8 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       }
       putRequest(null, request.event.id);
       showResult(request.identity, R.interrupted, current);
-      return [exceptionEvent(request.event.id, current.row, request.identity.videoId)];
+      return [reportOrderException(request, current.row, { stage: 'worker-interrupted', status: current.status,
+        error: '执行进程已中断，已保留原勾选与回执供续跑' })];
     }
     for (const file of resumeFiles()) {
       const { targets, options } = readState(file);
@@ -492,6 +499,12 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
         String(row.videoId) === target.videoId);
       const previous = entry && consumed.find(item => rowForConsumed([entry], item));
       const existing = entry && queued.find(item => rowForConsumed([entry], item));
+      const recovery = target.reviewId && previous?.recovery;
+      if (target.reviewId && (!previous?.halted || recovery?.reviewId !== target.reviewId ||
+          !isTriggerSheet(target.sheetId) || existing || (entry.status && entry.status !== '待发布'))) {
+        skipped.push(target);
+        continue;
+      }
       const expediteCapacity = retryCapacity && existing && !existing.pid && !existing.blocked && entry.result === R.capacity &&
         existing.capacityRetries && existing.capacityUntil === existing.notBefore && existing.notBefore > now();
       const expeditePreheat = retryPreheat && existing && !existing.pid && !existing.blocked && entry.result === R.preheat &&
@@ -536,8 +549,10 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       }
       const event = { id: randomUUID(), type: eventType, subject: `row-${entry.row}`,
         summary: `飞书登记表第 ${entry.row} 行按原勾选和回执恢复` };
-      if (previous.halted) delete previous.halted;
-      queued.push({ identity: previous.identity, event, row: entry.row });
+      delete previous.halted;
+      delete previous.recovery;
+      queued.push({ identity: previous.identity, event, row: entry.row,
+        ...(recovery ? { reviewRecovery: recovery.action } : {}) });
       resumed.push(target);
     }
     if (resumed.length) {
@@ -584,7 +599,10 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       } catch (readError) {
         console.warn('飞书暂不可回读，已保留原单重试：', readError.message);
       }
-      return { row: request.row, status: `飞书暂时不可用，${minutes} 分钟后按原单核验回写` };
+      return { row: request.row, status: `飞书暂时不可用，${minutes} 分钟后按原单核验回写`,
+        ...(failures === 3 ? { review: reportOrderException(request, request.row, {
+          stage: 'feishu-read-write', automaticRetry: true, error: '飞书连续三次暂时不可用，原单仍保留定时回读',
+        }) } : {}) };
     }
   }
 
@@ -633,6 +651,9 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       } else {
         videoIdFrom(claimed.videoId);
         attempted = true;
+        if (request.reviewRecovery === 'sync-ids') {
+          await workflow.executeAsync('sync-ids', { identity, row: claimed.row });
+        }
         let lastDisplay = claimed.result;
         const options = { identity, through: '已投稿',
           allow: request.postChecks || request.timeoutStage === 'verify-post' ? [] : [...allow],
@@ -712,7 +733,10 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       putRequest(waitingRequest(request, 'capacity', { capacityRetries: capacityRetries + 1, notBefore,
         capacityUntil: notBefore, capacitySpace, event: { ...request.event, id: randomUUID() } }), id);
       await showResultAsync(identity, R.capacity, final);
-      return { row: final.row, status: `页面暂满，${minutes} 分钟后按原单回执重试`, timings };
+      return { row: final.row, status: `页面暂满，${minutes} 分钟后按原单回执重试`, timings,
+        ...(capacityRetries === 2 ? { review: reportOrderException(request, final.row, {
+          stage: 'page-capacity', status: final.status, automaticRetry: true, error: summary.slice(0, 300),
+        }) } : {}) };
     }
     const lockRetries = request.lockRetries ?? 0;
     if (attempted && final.checked && !finalPublication(final.status) &&
@@ -723,7 +747,7 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       await showResultAsync(identity, R.lock, final);
       return { row: final.row, status: `回执写入繁忙，${minutes} 分钟后按原单回执重试`, timings };
     }
-    const needsReview = attempted && !finalPublication(final.status);
+    const needsReview = attempted && final.checked && !finalPublication(final.status);
     let checkpoint;
     if (needsReview) {
       try {
@@ -735,11 +759,11 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
     const postingStage = publicationStarted || ['publish-begin', 'verify-post', 'publish-writeback'].includes(checkpoint?.next);
     // Other retries resume the durable checkpoint, which requires platform
     // evidence before a pending external submission can be retried.
-    if (browserTimeout && final.checked && needsReview && checkpoint?.next && !postingStage) {
+    const timeoutRetries = request.timeoutStage === checkpoint?.next ? request.timeoutRetries ?? 0 : 0;
+    if (!request.reviewRecovery && browserTimeout && needsReview && checkpoint?.next && !postingStage && timeoutRetries < 2) {
       const stage = checkpoint.next;
-      const retries = request.timeoutStage === stage ? request.timeoutRetries ?? 0 : 0;
-      const minutes = [1, 5, 15, 30][Math.min(retries, 3)];
-      putRequest(waitingRequest(request, 'pageRetry', { timeoutStage: stage, timeoutRetries: retries + 1,
+      const minutes = timeoutRetries ? 5 : 1;
+      putRequest(waitingRequest(request, 'pageRetry', { timeoutStage: stage, timeoutRetries: timeoutRetries + 1,
         notBefore: now() + minutes * 60_000, event: { ...request.event, id: randomUUID() } }), id);
       await showResultAsync(identity, R.pageRetry, final);
       return { row: final.row, status: `页面超时，${minutes} 分钟后按原单回执续办`, timings };
@@ -749,7 +773,7 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
     const canResumeUpload = !pendingUpload ||
       (pendingUpload.stage === 'video-ready' && pendingUpload.attempt?.selected === true);
     const waitingForPreview = result.reason === '同单视频预览尚未就绪' && pendingUpload?.attempt?.selected === true;
-    if (final.checked && !final.status && retries < 2 && (transientBrowserError.test(summary) || waitingForPreview) &&
+    if (!request.reviewRecovery && final.checked && !final.status && retries < 2 && (transientBrowserError.test(summary) || waitingForPreview) &&
         checkpoint?.next === 'video-ready' && canResumeUpload &&
         (checkpoint.receipts?.ordered || checkpoint.verifiedOrder)) {
       const minutes = retries ? 5 : 1;
@@ -758,24 +782,35 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       await showResultAsync(identity, R.preview, final);
       return { row: final.row, status: `原单上传暂未就绪，${minutes} 分钟后重试（${retries + 1}/2）`, timings };
     }
+    let recovery;
+    if (!request.reviewRecovery && needsReview && isTriggerSheet(identity.sheetId) && checkpoint && !checkpoint.pending) {
+      if (checkpoint.receipts?.['task-published'] && /平台回执已保存，飞书 ID 同步未通过/.test(summary)) {
+        recovery = { reviewId: id + '-review', action: 'sync-ids' };
+      } else if (!postingStage && (
+          browserTimeout && timeoutRetries >= 2 && !/正由用户控制/.test(summary) ||
+          checkpoint.next === 'video-ready' && (checkpoint.receipts?.ordered || checkpoint.verifiedOrder) &&
+          /星图没有返回新的抖音投稿窗口|page label not found:|cannot intercept a file chooser without a Page session/.test(summary))) {
+        recovery = { reviewId: id + '-review', action: 'resume' };
+      }
+    }
     putRequest(null, id);
     if (final.checked && !finalPublication(final.status)) {
       const latestConsumed = readState(consumedPath, []);
       if (latestConsumed.some(item => rowForConsumed([final], item))) {
         saveState(consumedPath, latestConsumed.map(item =>
-          rowForConsumed([final], item) ? { ...item, halted: true } : item));
+          rowForConsumed([final], item) ? { ...item, halted: true, recovery } : item));
       }
       await showResultAsync(identity, pausedResult(checkpoint?.next ?? timings.at(-1)?.stage ?? result.next, summary), final);
     }
-    const detail = needsReview ? JSON.stringify({
-      sheetId: identity.sheetId, category: identity.category, row: final.row, videoId: identity.videoId,
+    const review = needsReview ? reportOrderException(request, final.row, {
       stage: checkpoint?.next ?? timings.at(-1)?.stage ?? result.next, status: final.status || '办理中',
       completed: Object.keys(checkpoint?.receipts ?? {}),
       pending: checkpoint?.pending?.stage ?? Boolean(checkpoint?.pending), error: summary.slice(0, 300),
+      ...(recovery ? { recovery } : {}),
     }) : undefined;
     return { row: final.row, status: summary.replace(/\s+/g, ' ').slice(0, 240),
       ...(timings.length ? { timings } : {}),
-      ...(needsReview ? { review: exceptionEvent(id, final.row, identity.videoId, detail) } : {}) };
+      ...(review ? { review } : {}) };
   }
 
   async function processBatch(id, finish) {
@@ -834,7 +869,7 @@ export function createSheetTrigger({ path = queuePath, readRows = readSheetTrigg
       const running = processRequest(job.event.id, displays, claimed).then(result => ({ ...result, startedAt, finishedAt: Date.now() })).catch(error => {
         console.error(error);
         return { row: job.row, status: `暂停，请核对：${error.message}`,
-          review: exceptionEvent(job.event.id, job.row, job.identity.videoId) };
+          review: reportOrderException(job, job.row, { error: error.message.slice(0, 300) }) };
       }).finally(() => { displays.delete(job.event.id); active.delete(job.event.id); });
       active.set(job.event.id, { row, running });
       jobs.push(running);
@@ -1003,7 +1038,23 @@ function reportEvents(summary, events) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const context = process.env.AGENT_AUTOLOOP_CONTEXT;
-  if (process.argv[2] === 'resume-received') {
+  if (process.argv[2] === 'resume-reviewed') {
+    const targets = automationEvents(context, recoveryType).flatMap(event => {
+      let detail;
+      try { detail = JSON.parse(event.detail); } catch { return []; }
+      const { sheetId, row, videoId, reviewId } = detail ?? {};
+      if (!isTriggerSheet(sheetId) || !Number.isSafeInteger(row) || row < 2 ||
+          typeof videoId !== 'string' || !/^\d+$/.test(videoId) ||
+          typeof reviewId !== 'string' || !reviewId) return [];
+      return [{ sheetId, row, videoId, reviewId }];
+    });
+    if (targets.length) {
+      const result = createSheetTrigger().resumeReceived(targets);
+      console.log(JSON.stringify(result));
+      if (result.resumed?.length || result.accepted?.length) await wakeWorkbook('Codex 核对后按星图原单续跑').catch(error =>
+        console.error('唤醒查表失败，下一轮定时检查将继续：', error.message));
+    }
+  } else if (process.argv[2] === 'resume-received') {
     const targets = process.argv.slice(3).map(value => {
       const [sheetId, row, videoId, extra] = value.split(':');
       if (extra !== undefined || !sheetId || !/^\d+$/.test(row ?? '') || Number(row) < 2 || !/^\d+$/.test(videoId ?? '')) {
