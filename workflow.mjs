@@ -23,7 +23,7 @@ import { captionFor, matchesCaption } from './.agents/skills/xingtu-prepare-vide
 export const stages = ['source-verified', 'form-ready', 'task-published', 'assigned', 'enrolled', 'ordered', 'video-ready'];
 const existingStages = ['assigned', 'source-verified', 'enrolled', 'ordered', 'video-ready'];
 const externalStages = new Set(['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready']);
-const publicationCommands = ['publish-status', 'publish-prepare', 'publish-editor', 'publish-begin', 'publish-retry', 'publish-record', 'publish-writeback'];
+const publicationCommands = ['publish-status', 'publish-prepare', 'publish-source', 'publish-editor', 'publish-begin', 'publish-retry', 'publish-record', 'publish-writeback'];
 const stateDirectory = activeStateDirectory;
 const postedStatus = /^(发布成功|已发布|投稿成功|视频审核中|审核中|平台审核中|审核通过|已投稿|待客户审核|客户确认中|作品审核中|作品已提交|内容已发布|提交成功|待审核|结果公示中|已完成|已结算|已结束)$/;
 const terminalPlatformStatus = /^(结果公示中|已完成|已结算|已结束)$/;
@@ -648,11 +648,18 @@ export function createWorkflow({
   }
 
   function canReplaceUncommittedExistingTask(record, entry, requestedIdentity) {
+    const switchingFromUnpublishedCreate =
+      (record?.identity?.publicationMode ?? '创建星图') === '创建星图' &&
+      !record?.receipts?.['task-published'];
+    const switchingBetweenExistingTasks =
+      record?.identity?.publicationMode === '已有星图' &&
+      entry?.taskId !== record?.identity?.taskId;
     return Boolean(record && entry &&
       requestedIdentity && requestedIdentity.taskId === entry.taskId &&
-      record.identity.publicationMode === '已有星图' &&
+      (requestedIdentity.publicationMode ?? '已有星图') === '已有星图' &&
+      (switchingFromUnpublishedCreate || switchingBetweenExistingTasks) &&
       (entry.publicationMode ?? '创建星图') === '已有星图' &&
-      numericId(entry.taskId) && entry.taskId !== record.identity.taskId &&
+      numericId(entry.taskId) &&
       !entry.status && !entry.orderId &&
       !record.pending && !record.verifiedOrder &&
       !record.receipts?.enrolled && !record.receipts?.ordered && !record.receipts?.['video-ready']);
@@ -706,7 +713,8 @@ export function createWorkflow({
     const { creator } = accountFor(record.identity);
     const category = categoryOf(record.identity);
     const declaration = live.aiGenerated === '是' ? 'ai' : live.aiGenerated === '否' ? 'none' : null;
-    const context = { row: live.row, tableStatus: live.status, taskTitle: record.taskTitle, account: accountFor(record.identity), taskId: ready.taskId,
+    const context = { row: live.row, tableStatus: live.status, identity: record.identity, sourceReceipt: record.receipts['source-verified'] ?? null,
+      taskTitle: record.taskTitle, account: accountFor(record.identity), taskId: ready.taskId,
       orderId: ready.orderId, videoId: ready.videoId, creator, category,
       ...(ready.postingSpace ? { postingSpace: ready.postingSpace } : {}), editorPage: ready.page, editor: ready.editor, declaration, recoveredOrder: Boolean(record.verifiedOrder) };
     const current = () => ({ ...context, videoTitle: record.videoTitle ?? null, pending: post.pending ?? null, receipt: post.receipt ?? null,
@@ -742,11 +750,20 @@ export function createWorkflow({
     }
     requireCheck(!post.receipt, '该行已有投稿回执，请检查回写状态');
     if (command !== 'publish-record') requireCheck(live.status === '待发布', '该行已标为已投稿，请核实平台回执');
+    if (command === 'publish-source') {
+      requireCheck(!post.pending, '已尝试投稿，先核实平台回执');
+      record.receipts['source-verified'] = validateReceipt('source-verified', receipt, record, resolveSource);
+      saveState(state);
+      return { ...current(), sourceReceipt: record.receipts['source-verified'] };
+    }
     if (command === 'publish-editor') {
       requireCheck(!post.pending, '已尝试投稿，先核实平台回执');
-      record.receipts['video-ready'] = validateReceipt('video-ready', { ...ready, editor: receipt }, record, resolveSource);
+      const nextReady = receipt?.editor && typeof receipt.editor === 'object'
+        ? { ...ready, ...receipt }
+        : { ...ready, editor: receipt };
+      record.receipts['video-ready'] = validateReceipt('video-ready', nextReady, record, resolveSource);
       saveState(state);
-      return { ...current(), editor: receipt };
+      return { ...current(), editor: record.receipts['video-ready'].editor, editorPage: record.receipts['video-ready'].page };
     }
     if (command === 'publish-retry') {
       requireCheck(post.pending && receipt?.status === '未提交' && typeof receipt.evidence === 'string' &&

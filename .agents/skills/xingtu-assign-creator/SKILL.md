@@ -5,12 +5,12 @@ description: 在星图下单项目中，为已发布的巨量星图任务从客�
 
 # 星图任务指派达人
 
-复用本项目 Ego Lite 的客户侧「星图角色接入」空间和本任务标签页。阅读 ego-browser 的 `SKILL.md`，运行 `ego-browser skill`，由实际配置为 `gpt-6.1-terra` 的代理在后台运行[指派脚本](scripts/assign.mjs)，保持用户当前的标签焦点。
+核对品牌、广告主与任务 ID，按品牌配置选择客户侧登录锚点，只操作该订单的独立空间和本任务标签页。阅读 ego-browser 的 `SKILL.md`，运行 `ego-browser skill`，由实际配置为 `gpt-6.1-terra` 的代理在后台运行[指派脚本](scripts/assign.mjs)，保持用户当前的标签焦点。
 
 飞书登记行为「已有星图」时，从[登记表流程](../xingtu-from-sheet/SKILL.md#按发布形式开始)取「星图任务 ID」，在 `through: "assigned"` 完成这一段。星图实际任务名以详情回读为准。
 
 1. 从本轮发布回执、用户提供的任务 ID 或详情链接取得任务 ID。有任务全名时同时传入 `expectedTitle`。仅有标题时，先在「我的任务 → 任务管理」核对唯一匹配的任务 ID。目标无法唯一定位时报告。
-2. 在 `ego-browser nodejs` 中导入 `prepareCreatorAssignment`，传入字符串 `taskId`。传入登记行的 `category` 可选择相应达人。抛光的默认达人是 **造物者官方旗舰店小气泡抛光面膜**。用户指定其他达人时，把完整名称传给 `creator`。
+2. 在 `ego-browser nodejs` 中导入 `prepareCreatorAssignment`，传入字符串 `taskId`。传入登记行的 `category` 可选择相应达人。按登记品类核对达人全名和 ID。用户指定其他达人时，把完整名称传给 `creator`。
 
 ```sh
 ego-browser nodejs -e '

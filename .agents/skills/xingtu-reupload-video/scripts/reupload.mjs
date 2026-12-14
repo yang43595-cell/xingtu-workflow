@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomInt } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 import {
   closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { claimOrderLock } from '../../../../order-lock.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -13,12 +13,13 @@ import { activeBrandId, activeStateDirectory as defaultStateDirectory, extractBr
 import { executable, resolveCommandInvocation } from '../../../../config/machine.mjs';
 import { sheets } from '../../../../config/workbook.mjs';
 import {
-  claimedTrigger, originalSheet, readSheetTriggersAsync, readVideoTitlesAsync,
+  claimedTrigger, isTransientFeishuError, originalSheet, readSheetTriggersAsync, readVideoTitlesAsync,
   sameSheet, setSubmittedPublicationAsync, syncRegistrationIdsAsync, triggerResults,
   videoIdFrom, writeSheetTriggerAsync,
 } from '../../../../registration.mjs';
 import { fetchApiSource, removeApiSource, verifyApiSource } from '../../../../source-api.mjs';
 import { transcodeStagedVideo } from './transcode.mjs';
+import { captionFromReviewRecord } from '../../../../creator-post.mjs';
 
 const execFileAsync = promisify(execFile);
 const workerUrl = new URL('./ego-reupload-worker.mjs', import.meta.url).href;
@@ -136,23 +137,6 @@ export function parseCliArgs(rawArgv = process.argv.slice(2)) {
   return options;
 }
 
-function claimOrderLock(directory, identity) {
-  const lockDirectory = join(directory, 'order-locks');
-  mkdirSync(lockDirectory, { recursive: true, mode: 0o700 });
-  const key = createHash('sha256')
-    .update(JSON.stringify([identity.sheetId ?? originalSheet, String(identity.videoId)]))
-    .digest('hex');
-  const db = new DatabaseSync(join(lockDirectory, `${key}.sqlite`), { timeout: 0 });
-  try {
-    db.exec('BEGIN IMMEDIATE');
-  } catch (error) {
-    db.close();
-    if (error.errcode === 5) return null;
-    throw error;
-  }
-  return () => db.close();
-}
-
 async function acquireWorkflowLock(directory, waitMs = 60_000) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const lockPath = join(directory, 'lock');
@@ -199,25 +183,30 @@ function readArchiveRecords(directory) {
   return records;
 }
 
+function matchesOrder(record, liveRow) {
+  const publication = record.publication?.receipt;
+  const ready = record.receipts?.['video-ready'];
+  const recOrder = publication?.orderId ?? ready?.orderId ?? record.identity.orderId;
+  const recTask = publication?.taskId ?? ready?.taskId ?? record.receipts?.['task-published']?.taskId ?? record.identity.taskId;
+  return numericId(liveRow.orderId) && numericId(liveRow.taskId) &&
+    String(recOrder) === String(liveRow.orderId) && String(recTask) === String(liveRow.taskId);
+}
+
 export function findHistoricalRecord(state, archivedRecords, liveRow) {
   const candidates = [
-    ...(state?.inProgress ?? []),
-    ...(state?.completed ?? []),
-    ...archivedRecords,
-  ];
-  const matching = candidates.filter(record =>
-    record?.identity &&
-    sameSheet(record.identity, liveRow) &&
-    String(record.identity.videoId) === String(liveRow.videoId),
-  );
-  if (!matching.length) return null;
-  const exactOrder = matching.filter(record => {
-    const recOrder = record.publication?.receipt?.orderId ?? record.receipts?.['video-ready']?.orderId ?? record.identity?.orderId;
-    const recTask = record.publication?.receipt?.taskId ?? record.receipts?.['video-ready']?.taskId ??
-      record.receipts?.['task-published']?.taskId ?? record.identity?.taskId;
-    return (!liveRow.orderId || recOrder === liveRow.orderId) && (!liveRow.taskId || recTask === liveRow.taskId);
-  });
-  return (exactOrder.length ? exactOrder : matching).at(-1);
+    ...(state?.inProgress ?? []).toReversed(),
+    ...(state?.completed ?? []).toReversed(),
+    ...archivedRecords.toReversed(),
+  ].filter(record => record?.identity && sameSheet(record.identity, liveRow));
+  const exactOrder = candidates.filter(record => matchesOrder(record, liveRow));
+  if (exactOrder.length) {
+    // A later reupload in the hot ledger supersedes archived versions of the original ID.
+    return exactOrder[0];
+  }
+  return candidates.find(record => String(record.identity.videoId) === String(liveRow.videoId) &&
+    (!numericId(liveRow.orderId) ||
+      ![record.publication?.receipt?.orderId, record.receipts?.['video-ready']?.orderId, record.identity.orderId].some(numericId)) &&
+    (!record.identity.taskId || !liveRow.taskId || String(record.identity.taskId) === String(liveRow.taskId))) ?? null;
 }
 
 export function resolveCaptionChoice({ explicitCaption, liveRow, historicalRecord, titlePool, recentTitles = [] }) {
@@ -232,7 +221,7 @@ export function resolveCaptionChoice({ explicitCaption, liveRow, historicalRecor
     return { title: specified, source: 'specified', row: liveRow.row };
   }
   const savedTitle = historicalRecord?.videoTitle;
-  if (savedTitle?.title && savedTitle.source !== 'specified') {
+  if (savedTitle?.title) {
     return savedTitle;
   }
   const fallbackSaved = historicalRecord?.receipts?.['video-ready']?.editor?.sheetCopy ??
@@ -249,12 +238,14 @@ export function resolveCaptionChoice({ explicitCaption, liveRow, historicalRecor
   return pool[randomInt(pool.length)];
 }
 
-function selectTargetRow(rows, { videoId, sheetId, row }) {
-  check(videoId || (sheetId && row !== undefined), '请提供要重传的红魔方成片 ID（或同时提供 --sheet 与 --row）');
+function selectTargetRow(rows, { videoId, sheetId, row, expectedOrder }) {
+  check(videoId || (sheetId && (row !== undefined || expectedOrder)), '请提供要重传的红魔方成片 ID（或同时提供 --sheet 与 --row）');
   const targetVideoId = videoId ? videoIdFrom(videoId) : undefined;
   const matched = rows.filter(entry => {
     if (sheetId && !sameSheet(entry, { sheetId })) return false;
     if (row !== undefined && entry.row !== row) return false;
+    if (expectedOrder && (String(entry.taskId) !== String(expectedOrder.taskId) ||
+        String(entry.orderId) !== String(expectedOrder.orderId))) return false;
     if (targetVideoId && String(entry.videoId) !== targetVideoId) return false;
     return true;
   });
@@ -263,8 +254,13 @@ function selectTargetRow(rows, { videoId, sheetId, row }) {
     matched.length === 1,
     `成片 ${targetVideoId} 在飞书匹配到多行（${matched.map(m => `${m.category}第${m.row}行`).join('、')}），请加 --sheet 或 --row 指定`,
   );
-  const [liveRow] = matched;
-  liveRow.videoId = videoIdFrom(liveRow.videoId);
+  const [rowData] = matched;
+  const liveRow = {
+    ...rowData,
+    videoId: videoIdFrom(rowData.videoId),
+    taskId: String(rowData.taskId ?? ''),
+    orderId: String(rowData.orderId ?? ''),
+  };
   check(numericId(liveRow.taskId), `飞书${liveRow.category}表第 ${liveRow.row} 行缺少有效的星图任务 ID`);
   check(
     ['是', '否', ''].includes(liveRow.aiGenerated ?? ''),
@@ -274,7 +270,7 @@ function selectTargetRow(rows, { videoId, sheetId, row }) {
 }
 
 export function applyLedgerReuploadUpdate({
-  state, checks, liveRow, updatedRow, historicalRecord, sourceReceipt, selectedTitle, browserResult, nowMs = Date.now(),
+  state, checks, liveRow, updatedRow, historicalRecord, sourceReceipt, selectedTitle, browserResult, dedup = false, transcodeReport, nowMs = Date.now(),
 }) {
   const rowNumber = updatedRow?.row ?? liveRow.row;
   const tableStatus = updatedRow?.status ?? '已投稿';
@@ -292,7 +288,7 @@ export function applyLedgerReuploadUpdate({
     publicationMode: liveRow.publicationMode || historicalRecord?.identity?.publicationMode || '已有星图',
     status: '',
     taskId: browserResult.taskId,
-    orderId: historicalRecord?.identity?.orderId ?? null,
+    orderId: browserResult.orderId,
     specifiedTitle: liveRow.specifiedTitle ?? '',
     aiGenerated: liveRow.aiGenerated || '否',
     sheetId,
@@ -334,22 +330,40 @@ export function applyLedgerReuploadUpdate({
     issues: browserResult.coverIssues ?? [],
   };
 
-  const nextInProgress = (state.inProgress ?? []).filter(
-    item => !(sameSheet(item.identity, liveRow) && String(item.identity?.videoId) === String(liveRow.videoId)),
-  );
-  const completedList = [...(state.completed ?? [])];
-  const existingIdx = completedList.findIndex(
-    item => sameSheet(item.identity, liveRow) && String(item.identity?.videoId) === String(liveRow.videoId),
-  );
+  const sameRecord = item => sameSheet(item.identity, liveRow) &&
+    (item === historicalRecord || matchesOrder(item, browserResult) ||
+      (!item.publication?.receipt?.orderId && !item.receipts?.['video-ready']?.orderId && !item.identity.orderId &&
+        String(item.identity.videoId) === String(liveRow.videoId) && item.identity.sequence === liveRow.sequence));
+  const nextInProgress = (state.inProgress ?? []).filter(item => !sameRecord(item));
+  const completedList = (state.completed ?? []).filter(item => !sameRecord(item));
 
   const mergedReceipts = {
-    ...(historicalRecord?.receipts ?? (existingIdx >= 0 ? completedList[existingIdx].receipts : {})),
+    ...historicalRecord?.receipts,
     'source-verified': persistedSource,
     'video-ready': videoReadyReceipt,
   };
+  const history = historicalRecord?.reuploadHistory ?? [];
+  const plan = transcodeReport?.plan;
+  const version = (history.at(-1)?.version ?? 0) + 1;
+  const historyEntry = {
+    version,
+    at: new Date(nowMs).toISOString(),
+    mode: dedup ? 'dedup' : 'normal',
+    videoId: String(liveRow.videoId),
+    previousVideoId: historicalRecord?.identity?.videoId != null ? String(historicalRecord.identity.videoId) : null,
+    sourceBytes: sourceReceipt.rawBytes ?? persistedSource.bytes ?? null,
+    awemeId: awemeId ?? null,
+    publishedAt: publishedAt ?? null,
+    ...(plan ? { transcode: {
+      attemptIndex: plan.attemptIndex, trimHeadFrames: plan.trimHeadFrames, trimTailFrames: plan.trimTailFrames,
+      dropCutFrames: plan.dropCutFrames, chosenCuts: plan.chosenCuts, cropRatio: plan.cropRatio,
+      targetDuration: plan.targetDuration, outputBytes: transcodeReport.transcodedBytes,
+    } } : {}),
+  };
 
   const updatedRecord = {
-    ...(historicalRecord ?? (existingIdx >= 0 ? completedList[existingIdx] : {})),
+    ...historicalRecord,
+    reuploadHistory: [...history, historyEntry],
     identity: baseIdentity,
     receipts: mergedReceipts,
     pending: null,
@@ -368,8 +382,7 @@ export function applyLedgerReuploadUpdate({
     },
   };
 
-  if (existingIdx >= 0) completedList[existingIdx] = updatedRecord;
-  else completedList.push(updatedRecord);
+  completedList.push(updatedRecord);
 
   const nextState = {
     ...state,
@@ -381,16 +394,17 @@ export function applyLedgerReuploadUpdate({
   nextChecks[`${sheetId}:${browserResult.orderId}`] = {
     nextAt: nowMs + 5 * 60 * 1000,
     terminal: false,
+    ...(awemeId ? { reuploadItemId: awemeId } : {}),
   };
 
   return { nextState, nextChecks, updatedRecord };
 }
 
-async function defaultRunBrowserWorker(payload) {
+async function runBrowserWorker(payload, operation, timeout) {
   const script = [
     `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};`,
-    `const { runBrowserReupload } = await import(${JSON.stringify(workerUrl)});`,
-    `const res = await runBrowserReupload(${JSON.stringify(payload)});`,
+    `const { ${operation} } = await import(${JSON.stringify(workerUrl)});`,
+    `const res = await ${operation}(${JSON.stringify(payload)});`,
     `console.log(${JSON.stringify(RESULT_MARKER)} + JSON.stringify(res));`,
   ].join('\n');
 
@@ -400,7 +414,7 @@ async function defaultRunBrowserWorker(payload) {
     const browserCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', script]);
     const out = await execFileAsync(browserCall.file, browserCall.args, {
       encoding: 'utf8',
-      timeout: 10 * 60_000,
+      timeout,
       maxBuffer: 8 * 1024 * 1024,
       ...(browserCall.shell ? { shell: true } : {}),
     });
@@ -415,6 +429,15 @@ async function defaultRunBrowserWorker(payload) {
   return JSON.parse(line.slice(RESULT_MARKER.length));
 }
 
+const defaultRunBrowserWorker = payload => runBrowserWorker(payload, 'runBrowserReupload', 10 * 60_000);
+export const readReuploadEligibility = payload => runBrowserWorker(payload, 'inspectReuploadEligibility', 45_000);
+
+export function reuploadEligibilityFeedback(review) {
+  if (review?.state === 'pending') return `重传未完成（当前版本${review.status}，暂不能重传）`;
+  if (review?.state === 'blocked') return `重传未完成（当前版本${review.status}，星图未开放重投入口）`;
+  return '重传待核对（未能核实原单最新作品或重投入口）';
+}
+
 export async function reuploadVideo(options = {}, deps = {}) {
   const {
     directory = defaultStateDirectory,
@@ -425,14 +448,31 @@ export async function reuploadVideo(options = {}, deps = {}) {
     removeSource = removeApiSource,
     transcodeVideo = transcodeStagedVideo,
     runBrowser = defaultRunBrowserWorker,
+    inspectEligibility = readReuploadEligibility,
     syncIds = syncRegistrationIdsAsync,
     markSubmitted = setSubmittedPublicationAsync,
     writeTrigger = writeSheetTriggerAsync,
     now = Date.now,
   } = deps;
 
-  const rows = await readRows();
+  async function readBeforePublish(read) {
+    try { return await read(); }
+    catch (error) {
+      if (isTransientFeishuError(error) || error instanceof SyntaxError && /JSON/.test(error.message)) {
+        error.safeBeforePublish = true;
+      }
+      throw error;
+    }
+  }
+  const rows = await readBeforePublish(readRows);
   const liveRow = selectTargetRow(rows, options);
+  const expected = options.expectedOrder;
+  if (options.retryAfter != null && expected) {
+    check(String(liveRow.videoId) === String(expected.videoId) && liveRow.name === expected.name &&
+      liveRow.aiGenerated === expected.aiGenerated && liveRow.specifiedTitle === expected.specifiedTitle &&
+      liveRow.category === expected.category && liveRow.publicationMode === expected.publicationMode &&
+      !liveRow.republishAction, '原单素材或重传指令已变化，请重新核对');
+  }
   const category = categoryOf(liveRow);
   const account = accountFor(liveRow);
   const sheetId = liveRow.sheetId ?? originalSheet;
@@ -442,99 +482,172 @@ export async function reuploadVideo(options = {}, deps = {}) {
   const reviewPath = join(directory, 'publication-review.json');
   const initialState = readJsonFile(statePath, { inProgress: [], completed: [] });
   const archivedRecords = readArchiveRecords(directory);
-  const historicalRecord = findHistoricalRecord(initialState, archivedRecords, liveRow);
-
-  const expectedTaskTitle = historicalRecord?.taskTitle ??
-    historicalRecord?.receipts?.assigned?.title ??
-    historicalRecord?.receipts?.enrolled?.title ??
-    historicalRecord?.receipts?.['video-ready']?.editor?.taskTitle ??
-    null;
+  let historicalRecord = findHistoricalRecord(initialState, archivedRecords, liveRow);
 
   const initialOrderId = numericId(liveRow.orderId)
     ? liveRow.orderId
     : (historicalRecord?.publication?.receipt?.orderId ??
        historicalRecord?.receipts?.['video-ready']?.orderId ??
-       null);
+       historicalRecord?.identity?.orderId ?? null);
 
   check(
     numericId(initialOrderId) || options.fromXingtu,
     `飞书第 ${liveRow.row} 行与本地回执均无抖音订单 ID；请加 --from-xingtu 从巨量星图达人端打开投稿窗口`,
   );
 
-  let titlePool;
-  if (!options.caption?.trim() && !liveRow.specifiedTitle?.trim() &&
-      !historicalRecord?.videoTitle?.title &&
-      !historicalRecord?.receipts?.['video-ready']?.editor?.sheetCopy &&
-      !historicalRecord?.publication?.receipt?.workCaption) {
-    titlePool = await readTitles(category);
-  }
-  const recentTitles = [
-    ...((initialState.recentTitles ?? []).filter(t => !t.category || t.category === category).map(t => t.title)),
-    ...((initialState.completed ?? []).map(r => r.videoTitle?.title).filter(Boolean)),
-  ];
-  const selectedTitle = resolveCaptionChoice({
-    explicitCaption: options.caption,
-    liveRow,
-    historicalRecord,
-    titlePool,
-    recentTitles,
-  });
-
-  const previousSource = historicalRecord?.receipts?.['source-verified'] ?? null;
-
-  if (options.dryRun) {
-    const prechecked = await verifySource({ identity: liveRow });
-    const prevBytes = previousSource?.bytes ?? previousSource?.apiFile?.bytes ?? previousSource?.apiMedia?.bytes ?? null;
-    const prevUrl = previousSource?.apiMedia?.url ?? null;
-    return {
-      outcome: 'dry-run',
-      sheetId,
-      row: liveRow.row,
-      category,
-      videoId: liveRow.videoId,
-      name: liveRow.name,
-      taskId: liveRow.taskId,
-      taskTitle: expectedTaskTitle,
-      orderId: initialOrderId,
-      creator: account.creator,
-      parentSpace: account.space,
-      feishuStatus: liveRow.status,
-      aiGenerated: liveRow.aiGenerated || '否',
-      declaration,
-      captionChoice: selectedTitle,
-      source: {
-        ...prechecked,
-        previousBytes: prevBytes,
-        previousUrl: prevUrl,
-        changedFromPrevious: prevBytes !== null
-          ? (prevBytes !== prechecked.apiMedia?.bytes || (prevUrl !== null && prevUrl !== prechecked.apiMedia?.url))
-          : null,
-      },
-    };
-  }
-
-  const releaseOrder = claimOrderLock(directory, { sheetId, videoId: liveRow.videoId });
-  check(releaseOrder, `成片 ${liveRow.videoId} 同一原单正在后台办理中，请稍后重试`);
-
+  const releases = [];
   let downloadedSource = null;
   let transcodeReport = null;
+  let version;
+  let preparing = false;
   try {
-    const prechecked = await verifySource({ identity: liveRow }).catch(() => null);
-    downloadedSource = await fetchSource({ identity: liveRow });
-    if (prechecked?.apiMedia) downloadedSource.apiMedia = prechecked.apiMedia;
+    if (!options.dryRun) {
+      const keys = [
+        ...(numericId(initialOrderId) ? [['douyin-order', String(initialOrderId)]] : []),
+        ...[...new Set([liveRow.videoId, historicalRecord?.identity?.videoId].filter(Boolean).map(String))].sort()
+          .map(videoId => [sheetId, videoId]),
+      ];
+      for (const key of keys) {
+        const release = claimOrderLock(directory, ...key);
+        check(release, `成片 ${liveRow.videoId} 同一原单正在后台办理中，请稍后重试`);
+        releases.push(release);
+      }
+    }
+    if (!options.dryRun) {
+      historicalRecord = findHistoricalRecord(readJsonFile(statePath, { inProgress: [], completed: [] }), archivedRecords, liveRow);
+    }
+    const expectedTaskTitle = historicalRecord?.taskTitle ??
+      historicalRecord?.receipts?.assigned?.title ??
+      historicalRecord?.receipts?.enrolled?.title ??
+      historicalRecord?.receipts?.['video-ready']?.editor?.taskTitle ??
+      null;
 
+    if (!options.dryRun) {
+      const receipt = historicalRecord?.publication?.receipt;
+      const lastUpload = historicalRecord?.reuploadHistory?.at(-1);
+      if (options.retryAfter && Date.parse(lastUpload?.at) >= options.retryAfter) {
+        return { outcome: 'reupload-blocked', stopRetry: true, row: liveRow.row,
+          feedback: '重传待核对（已有更新投稿回执，已停止旧请求）' };
+      }
+      let eligibility;
+      if (!receipt || (receipt.taskId === liveRow.taskId && receipt.orderId === initialOrderId)) {
+        eligibility = await inspectEligibility({
+          spaceName: `星图重传预检-${sheetId}-${initialOrderId ?? liveRow.taskId}`,
+          parentSpace: account.space, taskId: liveRow.taskId, taskTitle: expectedTaskTitle, creator: account.creator,
+          proof: { orderId: initialOrderId, itemId: receipt?.itemId, time: receipt?.workPublishedAt,
+            caption: captionFromReviewRecord(historicalRecord) },
+        }).catch(error => {
+          if (/登录失效|登录已失效|请重新登录|验证码|滑块|用户控制|under user control|control of this task space/i.test(error.message)) throw error;
+          return null;
+        });
+      }
+      if (eligibility?.newerWork) {
+        return { outcome: 'reupload-blocked', stopRetry: true, row: liveRow.row, eligibility,
+          feedback: '重传待核对（星图已有更新作品，未确认素材版本，已停止自动重投）' };
+      }
+      if (options.isRetry && /^(结果公示中|已发布|已完成发布|已完成|已结算|已结束|已删除)$/.test(eligibility?.status)) {
+        return { outcome: 'reupload-blocked', stopRetry: true, row: liveRow.row, eligibility,
+          feedback: `重传未完成（当前版本${eligibility.status}，已停止自动重投）` };
+      }
+      if (eligibility?.state !== 'allowed') {
+        return { outcome: 'reupload-blocked', row: liveRow.row, sheetId, orderId: initialOrderId,
+          eligibility, feedback: reuploadEligibilityFeedback(eligibility) };
+      }
+      // The order lock spans the live precheck and upload. Revalidate sheet identity after the page read.
+      const current = selectTargetRow(await readBeforePublish(readRows), { sheetId, videoId: liveRow.videoId, expectedOrder: liveRow });
+      check(current.taskId === liveRow.taskId && current.orderId === liveRow.orderId &&
+        current.specifiedTitle === liveRow.specifiedTitle && current.aiGenerated === liveRow.aiGenerated &&
+        current.name === liveRow.name && current.status === liveRow.status &&
+        (options.retryAfter == null || !current.republishAction), '重传预检期间登记资料已变化，请重新选择重传');
+    }
+    let titlePool;
+    if (!options.caption?.trim() && !liveRow.specifiedTitle?.trim() &&
+        !historicalRecord?.videoTitle?.title &&
+        !historicalRecord?.receipts?.['video-ready']?.editor?.sheetCopy &&
+        !historicalRecord?.publication?.receipt?.workCaption) {
+      titlePool = await readTitles(category);
+    }
+    const recentTitles = [
+      ...((initialState.recentTitles ?? []).filter(t => !t.category || t.category === category).map(t => t.title)),
+      ...((initialState.completed ?? []).map(r => r.videoTitle?.title).filter(Boolean)),
+    ];
+    const selectedTitle = resolveCaptionChoice({
+      explicitCaption: options.caption,
+      liveRow,
+      historicalRecord,
+      titlePool,
+      recentTitles,
+    });
+
+    const previousSource = historicalRecord?.receipts?.['source-verified'] ?? null;
+
+    if (options.dryRun) {
+      const prechecked = await verifySource({ identity: liveRow });
+      const prevBytes = previousSource?.bytes ?? previousSource?.apiFile?.bytes ?? previousSource?.apiMedia?.bytes ?? null;
+      const prevUrl = previousSource?.apiMedia?.url ?? null;
+      return {
+        outcome: 'dry-run',
+        sheetId,
+        row: liveRow.row,
+        category,
+        videoId: liveRow.videoId,
+        name: liveRow.name,
+        taskId: liveRow.taskId,
+        taskTitle: expectedTaskTitle,
+        orderId: initialOrderId,
+        creator: account.creator,
+        parentSpace: account.space,
+        feishuStatus: liveRow.status,
+        aiGenerated: liveRow.aiGenerated || '否',
+        declaration,
+        captionChoice: selectedTitle,
+        source: {
+          ...prechecked,
+          previousBytes: prevBytes,
+          previousUrl: prevUrl,
+          changedFromPrevious: prevBytes !== null
+            ? (prevBytes !== prechecked.apiMedia?.bytes || (prevUrl !== null && prevUrl !== prechecked.apiMedia?.url))
+            : null,
+        },
+      };
+    }
+
+    const prechecked = await verifySource({ identity: liveRow }).catch(() => null);
     const needsTranscode = Boolean(
       options.transcode || options.dedup ||
       (options.trimHeadFrames ?? 0) > 0 || (options.trimTailFrames ?? 0) > 0 ||
       (options.dropCutFrames ?? 0) > 0,
     );
+    const priorVersion = historicalRecord?.reuploadHistory?.at(-1);
+    const priorReceipt = historicalRecord?.publication?.receipt;
+    const currentMedia = prechecked?.apiMedia;
+    if (options.reuseCurrentPublication && !options.prepareOnly && !needsTranscode &&
+        liveRow.status === '已投稿' && priorVersion?.mode === 'normal' && !priorVersion.transcode &&
+        priorVersion.videoId === String(liveRow.videoId) && numericId(priorVersion.awemeId) &&
+        priorReceipt?.itemId === priorVersion.awemeId && priorReceipt.taskId === liveRow.taskId &&
+        priorReceipt.orderId === initialOrderId && historicalRecord.videoTitle?.title === selectedTitle.title &&
+        (historicalRecord.identity.aiGenerated === '是') === (declaration === 'ai') &&
+        currentMedia?.url && currentMedia.url === previousSource?.apiMedia?.url &&
+        currentMedia.bytes > 0 && currentMedia.bytes === previousSource.apiMedia.bytes) {
+      const checkState = readJsonFile(reviewPath, {})[`${sheetId}:${initialOrderId}`];
+      if (!checkState?.rejected && checkState?.status !== '已删除') {
+        return {
+          outcome: 'already-published', row: liveRow.row, sheetId, category, version: priorVersion.version,
+          taskId: liveRow.taskId, orderId: initialOrderId, videoId: liveRow.videoId,
+        };
+      }
+    }
+    preparing = true;
+    downloadedSource = await fetchSource({ identity: liveRow });
+    if (prechecked?.apiMedia) downloadedSource.apiMedia = prechecked.apiMedia;
     if (needsTranscode) {
       const rawReceipt = { ...downloadedSource };
       const transcoded = await transcodeVideo(downloadedSource.apiFile.path, liveRow.videoId, {
         dedup: Boolean(options.dedup),
-        trimHeadFrames: options.trimHeadFrames ?? (options.dedup ? 8 : 0),
-        trimTailFrames: options.trimTailFrames ?? (options.dedup ? 10 : 0),
-        dropCutFrames: options.dropCutFrames ?? (options.dedup ? 3 : 0),
+        attemptIndex: options.dedup ? (historicalRecord?.reuploadHistory ?? []).filter(item => item.mode === 'dedup').length : 0,
+        trimHeadFrames: options.trimHeadFrames,
+        trimTailFrames: options.trimTailFrames,
+        dropCutFrames: options.dropCutFrames,
         maxCuts: options.maxCuts ?? 6,
       });
       // Immediately clean up the untranscoded raw download and track the transcoded file as the staged upload source.
@@ -561,7 +674,9 @@ export async function reuploadVideo(options = {}, deps = {}) {
     const fileStat = statSync(downloadedSource.apiFile.path);
     const spaceName = `重传投稿-${category}-${sheetId}-${liveRow.videoId}`;
 
+    preparing = false;
     const browserResult = await runBrowser({
+      autoRetry: options.autoRetry,
       spaceName,
       parentSpace: account.space,
       taskId: liveRow.taskId,
@@ -580,6 +695,9 @@ export async function reuploadVideo(options = {}, deps = {}) {
       fromXingtu: Boolean(options.fromXingtu),
     });
 
+    if (browserResult.outcome === 'retry-before-publish') {
+      throw Object.assign(new Error(browserResult.message), { safeBeforePublish: true });
+    }
     if (browserResult.outcome === 'prepared') {
       return {
         ...browserResult,
@@ -592,35 +710,20 @@ export async function reuploadVideo(options = {}, deps = {}) {
       };
     }
 
-    // Refresh live Feishu row before writeback in case row index shifted while uploading.
-    const latestRows = await readRows();
-    const currentLive = selectTargetRow(latestRows, {
-      videoId: liveRow.videoId,
-      sheetId,
-      row: undefined,
-    });
-
-    if (!currentLive.orderId && numericId(browserResult.orderId)) {
-      await syncIds(currentLive, { taskId: browserResult.taskId, orderId: browserResult.orderId });
-    }
-
-    let updatedRow = currentLive;
-    if (currentLive.status !== '已投稿') {
-      updatedRow = await markSubmitted(currentLive, currentLive.status);
-    }
-    if (currentLive.result === triggerResults.rejected || claimedTrigger(currentLive.result)) {
-      await writeTrigger(updatedRow.row, triggerResults.submitted, sheetId).catch(() => {});
-    }
-
+    check(browserResult.outcome === 'published' && numericId(browserResult.publishedWork?.awemeId) &&
+      String(browserResult.taskId) === String(liveRow.taskId) &&
+      (!numericId(initialOrderId) || String(browserResult.orderId) === String(initialOrderId)),
+    '平台投稿回执待核对');
     const releaseWorkflow = await acquireWorkflowLock(directory);
     try {
       const latestState = readJsonFile(statePath, { inProgress: [], completed: [] });
       const latestChecks = readJsonFile(reviewPath, {});
-      const { nextState, nextChecks } = applyLedgerReuploadUpdate({
+      const { nextState, nextChecks, updatedRecord } = applyLedgerReuploadUpdate({
         state: latestState,
         checks: latestChecks,
-        liveRow: currentLive,
-        updatedRow,
+        liveRow,
+        dedup: Boolean(options.dedup),
+        transcodeReport,
         historicalRecord,
         sourceReceipt: downloadedSource,
         selectedTitle,
@@ -630,12 +733,35 @@ export async function reuploadVideo(options = {}, deps = {}) {
       const tmpState = `${statePath}.${process.pid}.tmp`;
       writeFileSync(tmpState, `${JSON.stringify(nextState)}\n`, { mode: 0o600 });
       renameSync(tmpState, statePath);
+      version = updatedRecord.reuploadHistory.at(-1).version;
 
       const tmpReview = `${reviewPath}.${process.pid}.tmp`;
       writeFileSync(tmpReview, JSON.stringify(nextChecks), { mode: 0o600 });
       renameSync(tmpReview, reviewPath);
     } finally {
       releaseWorkflow();
+    }
+
+    // Refresh live Feishu row before writeback in case row index shifted while uploading.
+    const latestRows = await readRows();
+    const currentLive = selectTargetRow(latestRows, {
+      videoId: liveRow.videoId,
+      sheetId,
+      expectedOrder: numericId(liveRow.orderId) ? liveRow : undefined,
+    });
+
+    if (!currentLive.orderId && numericId(browserResult.orderId)) {
+      await syncIds(currentLive, { taskId: browserResult.taskId, orderId: browserResult.orderId });
+    }
+
+    let updatedRow = currentLive;
+    if (currentLive.status !== '已投稿') {
+      updatedRow = await markSubmitted(currentLive, currentLive.status, {
+        taskId: browserResult.taskId, orderId: browserResult.orderId,
+      });
+    }
+    if (currentLive.result === triggerResults.rejected || claimedTrigger(currentLive.result)) {
+      await writeTrigger(updatedRow.row, triggerResults.submitted, sheetId).catch(() => {});
     }
 
     let stagedCleaned = false;
@@ -651,6 +777,7 @@ export async function reuploadVideo(options = {}, deps = {}) {
       sheetId,
       row: updatedRow.row,
       category,
+      version,
       previousFeishuStatus: liveRow.status,
       feishuStatus: updatedRow.status,
       sourceBytes: fileStat.size,
@@ -662,9 +789,11 @@ export async function reuploadVideo(options = {}, deps = {}) {
     if (downloadedSource && !options.prepareOnly) {
       try { removeSource(downloadedSource); } catch {}
     }
+    if (preparing) error.safeBeforePublish = true;
+    if (version) error.reuploadVersion = version;
     throw error;
   } finally {
-    releaseOrder();
+    for (const release of releases.reverse()) release();
   }
 }
 

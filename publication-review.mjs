@@ -14,10 +14,11 @@ import {
 import { captionFor } from './.agents/skills/xingtu-prepare-video/scripts/editor.mjs';
 import {
   findSameRegistration, isPostedPublicationStatus, isPublicationReviewStatus, isRejectedPublicationStatus, originalSheet,
-  readSheetTriggers, readSheetTriggersAsync,
+  readSheetTriggersAsync,
   setRejectedPublicationAsync, setReviewedPublicationAsync,
 } from './registration.mjs';
 import { readPublicationReceipts } from './workflow.mjs';
+import { claimOrderLock } from './order-lock.mjs';
 
 const auditPath = join(activeStateDirectory, 'publication-review.json');
 export const terminalAuditStatus = /^(已完成|已结算|已结束)$/;
@@ -106,7 +107,7 @@ function synthesizeSheetReviewRecord(row) {
   };
 }
 
-export function collectDuePublicationReviews(records, rows, checks, now, { target, forceAll = false } = {}) {
+export function collectDuePublicationReviews(records, rows, checks, now, { target, forceAll = false, cycle = false, keys } = {}) {
   const seenKeys = new Set();
   const candidates = [];
   const taskCounts = new Map();
@@ -127,6 +128,15 @@ export function collectDuePublicationReviews(records, rows, checks, now, { targe
     }
   };
 
+  const selectedKeys = keys ? new Set(keys) : null;
+  const isNewReupload = (record, check) => {
+    const receipt = record?.publication?.receipt;
+    const itemId = receipt?.itemId;
+    return Boolean(itemId && ((check?.reuploadItemId && itemId === check.reuploadItemId) ||
+      (record.reuploadHistory?.at(-1)?.awemeId === itemId && check?.workTime &&
+        receipt.workPublishedAt > check.workTime)));
+  };
+
   const buildCandidate = (key, record, row) => {
     const check = checks[key];
     const receiptTime = record.publication?.receipt?.workPublishedAt ?? null;
@@ -139,20 +149,27 @@ export function collectDuePublicationReviews(records, rows, checks, now, { targe
       row,
       singleTaskOrder: isSingleTaskOrder(row),
       knownWorkTime,
-      alreadyRejected: isRejectedPublicationStatus(row.status),
+      verifiedWork: check?.verifiedWork?.itemId === record.publication?.receipt?.itemId ? check?.verifiedWork : null,
+      alreadyRejected: isRejectedPublicationStatus(row.status) && !isNewReupload(record, check),
     };
   };
 
-  const shouldReview = (row, check) => {
+  const shouldReview = (key, row, check, record) => {
+    if (selectedKeys && !selectedKeys.has(key)) return false;
     if (target && (target.row !== row.row || target.sheetId !== row.sheetId)) return false;
     const posted = isPostedPublicationStatus(row.status);
     const rejected = isRejectedPublicationStatus(row.status);
     if (!posted && !rejected) return false;
     if (target) return true;
+    if (cycle) {
+      if (row.status === '已结束' || row.status === '结果公示中') return false;
+      if (rejected) return isNewReupload(record, check);
+      return true;
+    }
     if (posted) {
       // If local audit still carries a stale rejected marker after reupload reset Feishu to '已投稿', re-audit immediately.
       if (check?.rejected && row.status === '已投稿') return true;
-      if (row.status === '客户确认中' && !check?.customerConfirmedAt) return true;
+      if (row.status === '客户确认中' && !check?.customerConfirmedAt && !check?.confirmationCheckedAt) return true;
       // A historical terminal observation may predate audit writeback.
       const needsWriteback = isPublicationReviewStatus(check?.status) && check.status !== row.status;
       if (Boolean(check?.terminal && terminalAuditStatus.test(check.status ?? '')) && !needsWriteback) return false;
@@ -177,7 +194,7 @@ export function collectDuePublicationReviews(records, rows, checks, now, { targe
         String(row.videoId) !== receipt.videoId || accountFor(record.identity).creator !== receipt.creator) continue;
     const key = `${row.sheetId}:${receipt.orderId}`;
     seenKeys.add(key);
-    if (!shouldReview(row, checks[key])) continue;
+    if (!shouldReview(key, row, checks[key], record)) continue;
     candidates.push(buildCandidate(key, record, row));
   }
 
@@ -186,7 +203,7 @@ export function collectDuePublicationReviews(records, rows, checks, now, { targe
     if (!/^\d+$/.test(row?.orderId ?? '')) continue;
     const key = `${row.sheetId}:${row.orderId}`;
     if (seenKeys.has(key)) continue;
-    if (!shouldReview(row, checks[key])) continue;
+    if (!shouldReview(key, row, checks[key])) continue;
     const synthesized = synthesizeSheetReviewRecord(row);
     if (!synthesized) continue;
     seenKeys.add(key);
@@ -195,7 +212,7 @@ export function collectDuePublicationReviews(records, rows, checks, now, { targe
 
   const reviewPriority = candidate => {
     const status = candidate.row.status;
-    if (status === '客户确认中' && !checks[candidate.key]?.customerConfirmedAt) return 0;
+    if (status === '客户确认中' && !checks[candidate.key]?.customerConfirmedAt && !checks[candidate.key]?.confirmationCheckedAt) return 0;
     if (status === '已投稿' || status === '审核通过' || status === '客户确认中') return 1;
     if (isRejectedPublicationStatus(status)) return 3;
     return 2;
@@ -209,21 +226,25 @@ export function collectDuePublicationReviews(records, rows, checks, now, { targe
   });
 }
 
-export function hasDuePublicationReview() {
-  const checks = readAudit(auditPath);
-  const now = Date.now();
-  const rows = readSheetTriggers();
-  return collectDuePublicationReviews(readPublicationReceipts(), rows, checks, now).length > 0;
+export async function withPublicationReviewLock(run, directory = activeStateDirectory) {
+  const release = claimOrderLock(directory, 'publication-review');
+  if (!release) return { skipped: '星图审核巡检正在运行' };
+  try {
+    return await run();
+  } finally {
+    release();
+  }
 }
 
-function recordAuditCheck(checks, key, nowMs, { observed, rejectedWritten, effectiveStatus, customerConfirmed = false }) {
+function recordAuditCheck(checks, key, nowMs, { observed, rejectedWritten, effectiveStatus, customerConfirmed = false, confirmationChecked = false, verifiedWork = null }) {
   const previous = checks[key];
   const observedRejected = rejectedWorkStatus.test(observed?.status ?? '');
   const onSheetRejected = Boolean(rejectedWritten || isRejectedPublicationStatus(effectiveStatus));
   const workTime = observed?.time ?? previous?.workTime;
   const customerConfirmedAt = customerConfirmed ? nowMs : previous?.customerConfirmedAt;
+  const confirmationCheckedAt = confirmationChecked ? nowMs : previous?.confirmationCheckedAt;
 
-  if (onSheetRejected && observedRejected) {
+  if (onSheetRejected && observedRejected && (!previous?.reuploadItemId || observed.reason)) {
     const rejectedAt = rejectedWritten && !isRejectedPublicationStatus(effectiveStatus)
       ? nowMs
       : (inferredRejectedAt(previous) ?? nowMs);
@@ -243,13 +264,17 @@ function recordAuditCheck(checks, key, nowMs, { observed, rejectedWritten, effec
   const settled = terminalAuditStatus.test(observed?.status ?? '');
   const awaitingPostPublish = Boolean(customerConfirmedAt && !settled &&
     (observed?.status === '客户确认中' || effectiveStatus === '客户确认中'));
-  const cooldownMinutes = awaitingPostPublish ? 2 : (retrySoon ? 5 : 30);
+  const awaitingConfirmation = confirmationChecked && observed?.status === '客户确认中';
+  const cooldownMinutes = awaitingPostPublish ? 2 : (retrySoon || awaitingConfirmation ? 5 : 30);
   checks[key] = {
     nextAt: nowMs + cooldownMinutes * 60 * 1000,
     terminal: settled,
     ...(observed?.status ? { status: observed.status } : {}),
     ...(workTime ? { workTime } : {}),
+    ...(previous?.reuploadItemId && (!observed || (observedRejected && !observed.reason)) ? { reuploadItemId: previous.reuploadItemId } : {}),
     ...(customerConfirmedAt ? { customerConfirmedAt } : {}),
+    ...(confirmationCheckedAt ? { confirmationCheckedAt } : {}),
+    ...(verifiedWork ? { verifiedWork } : {}),
   };
   return { terminal: settled, settled };
 }
@@ -257,7 +282,7 @@ function recordAuditCheck(checks, key, nowMs, { observed, rejectedWritten, effec
 function recoveredStatusForRejectedRow(observedStatus) {
   if (isPublicationReviewStatus(observedStatus)) return observedStatus;
   if (terminalAuditStatus.test(observedStatus ?? '')) return '已结束';
-  if (pendingSubmittedWorkStatus.test(observedStatus ?? '')) return '已投稿';
+  if (pendingSubmittedWorkStatus.test(observedStatus ?? '') || /^(视频待发布|待视频发布)$/.test(observedStatus ?? '')) return '已投稿';
   return null;
 }
 
@@ -310,13 +335,15 @@ export async function auditPublicationReview({ target, path = auditPath, rows, r
     let observed = await inspect(record);
     let customerConfirmed = false;
     const report = { row: row.row, category: row.category, orderId: row.orderId, ...observed };
-    if (confirmCustomer && (observed?.status ?? row.status) === '客户确认中') {
+    const confirmationChecked = Boolean(confirmCustomer && observed?.status === '客户确认中');
+    if (confirmationChecked) {
       const creator = accountFor(record.identity).creator;
       let customerConfirmSpace;
       try {
         customerConfirmSpace = await openOrder(`星图客户确认-${record.publication.receipt.orderId}`, customerSpace, { create: true });
         const customerPage = await customerConfirmSpace.newPage();
-        const outcomes = await confirmCustomer(customerPage, { taskId: row.taskId, creators: [creator] });
+        const works = new Map([[creator, { itemId: record.publication.receipt.itemId, time: observed?.time }]]);
+        const outcomes = await confirmCustomer(customerPage, { taskId: row.taskId, creators: [creator], works });
         const outcome = outcomes?.get(creator);
         if (outcome?.status === 'commercial-rejected') {
           observed = { ...observed, status: '审核未通过', reason: outcome.reason || '千川预审未通过' };
@@ -346,6 +373,7 @@ export async function auditPublicationReview({ target, path = auditPath, rows, r
       rejectedWritten,
       effectiveStatus: tableStatus ?? row.status,
       customerConfirmed,
+      confirmationChecked,
     });
     saveAudit(path, checks, [key]);
     return report;
@@ -359,7 +387,7 @@ export async function auditPublicationReview({ target, path = auditPath, rows, r
 }
 
 export async function auditPublicationReviewBatch({
-  batchSize = 18, forceAll = false, path = auditPath,
+  batchSize = 18, forceAll = false, cycle = false, keys, path = auditPath,
   rows, records = readPublicationReceipts,
   openOrder = openOrderSpace, inspectTask = inspectCreatorTaskBatch,
   confirmCustomer = (openOrder === openOrderSpace && inspectTask === inspectCreatorTaskBatch ? confirmCustomerTaskDeliveries : null),
@@ -368,17 +396,9 @@ export async function auditPublicationReviewBatch({
 } = {}) {
   const loadRows = rows ? () => Promise.resolve(rows()) : () => readSheetTriggersAsync();
   const checks = readAudit(path);
-  const due = collectDuePublicationReviews(records(), await loadRows(), checks, now(), { forceAll });
+  const due = collectDuePublicationReviews(records(), await loadRows(), checks, now(), { forceAll, cycle, keys });
   const selected = Number.isFinite(batchSize) ? due.slice(0, Math.max(1, batchSize)) : due;
   if (!selected.length) return { checked: 0, confirmed: 0, rejected: 0, settled: 0, remainingDue: 0, skipped: '没有可核实的投稿记录' };
-
-  const byCategory = new Map();
-  for (const item of selected) {
-    const category = categoryOf(item.record.identity);
-    const list = byCategory.get(category) ?? [];
-    list.push(item);
-    byCategory.set(category, list);
-  }
 
   const updates = [];
   let checkedCount = 0;
@@ -386,13 +406,47 @@ export async function auditPublicationReviewBatch({
   let rejectedCount = 0;
   let settledCount = 0;
   let errorCount = 0;
+  const unreadKeys = [];
+  const retryKeys = [];
 
   const categorySessions = new Map();
   const observedByKey = new Map();
   const inspectedTasks = [];
   const confirmedKeys = new Set();
+  const confirmationCheckedKeys = new Set();
 
+  const releases = [];
+  let lockedCount = 0;
   try {
+    let eligible = selected;
+    if (records === readPublicationReceipts) {
+      eligible = selected.filter(entry => {
+        const release = claimOrderLock(activeStateDirectory, entry.row.sheetId, String(entry.row.videoId));
+        if (!release) return false;
+        releases.push(release);
+        return true;
+      });
+      const latest = new Map(records().map(record => [
+        `${record.identity.sheetId ?? originalSheet}:${record.publication.receipt.orderId}`, record.publication.receipt,
+      ]));
+      eligible = eligible.filter(entry => {
+        const current = latest.get(entry.key);
+        const prior = entry.record.publication.receipt;
+        return !current || (current.videoId === prior.videoId && current.itemId === prior.itemId &&
+          current.workPublishedAt === prior.workPublishedAt);
+      });
+      lockedCount = selected.length - eligible.length;
+      const eligibleKeys = new Set(eligible.map(entry => entry.key));
+      retryKeys.push(...selected.filter(entry => !eligibleKeys.has(entry.key)).map(entry => entry.key));
+    }
+    const byCategory = new Map();
+    for (const item of eligible) {
+      const category = categoryOf(item.record.identity);
+      const list = byCategory.get(category) ?? [];
+      list.push(item);
+      byCategory.set(category, list);
+    }
+
     await Promise.all([...byCategory.entries()].map(async ([category, items]) => {
       const parent = accountFor(items[0].record.identity).space;
       const spaceName = `星图批量巡检-${category}`;
@@ -414,11 +468,15 @@ export async function auditPublicationReviewBatch({
         try {
           const observedMap = await inspectTask(page, { taskId, taskTitle, creator, entries });
           for (const entry of entries) {
-            observedByKey.set(entry.key, observedMap.get(entry.key) ?? null);
+            const observed = observedMap.get(entry.key);
+            const version = entry.record.reuploadHistory?.at(-1);
+            const earlierVersion = version?.publishedAt && observed?.time < version.publishedAt;
+            observedByKey.set(entry.key, earlierVersion ? null : observed ?? null);
           }
           inspectedTasks.push({ category, taskId, taskTitle, creator, entries });
         } catch (error) {
           errorCount += entries.length;
+          retryKeys.push(...entries.map(entry => entry.key));
           const touchedKeys = [];
           for (const entry of entries) {
             touchedKeys.push(entry.key);
@@ -434,8 +492,9 @@ export async function auditPublicationReviewBatch({
       const confirmByTask = new Map();
       for (const group of inspectedTasks) {
         for (const entry of group.entries) {
-          const currentStatus = observedByKey.get(entry.key)?.status ?? entry.row.status;
+          const currentStatus = observedByKey.get(entry.key)?.status;
           if (currentStatus !== '客户确认中') continue;
+          confirmationCheckedKeys.add(entry.key);
           const list = confirmByTask.get(group.taskId) ?? [];
           list.push({ entry, group });
           confirmByTask.set(group.taskId, list);
@@ -450,7 +509,11 @@ export async function auditPublicationReviewBatch({
           for (const [taskId, items] of confirmByTask) {
             const creators = [...new Set(items.map(({ entry }) => accountFor(entry.record.identity).creator))];
             try {
-              const outcomes = await confirmCustomer(customerPage, { taskId, creators });
+              const works = new Map(items.map(({ entry }) => {
+                const receipt = entry.record.publication.receipt;
+                return [receipt.creator, { itemId: receipt.itemId, time: observedByKey.get(entry.key)?.time }];
+              }));
+              const outcomes = await confirmCustomer(customerPage, { taskId, creators, works });
               for (const { entry, group } of items) {
                 const creator = accountFor(entry.record.identity).creator;
                 const outcome = outcomes?.get(creator);
@@ -458,15 +521,25 @@ export async function auditPublicationReviewBatch({
                   const prev = observedByKey.get(entry.key);
                   observedByKey.set(entry.key, {
                     ...prev,
+                    verifyCustomerItem: false,
                     status: '审核未通过',
                     reason: outcome.reason || '千川预审未通过',
                   });
                 } else if (outcome && ['confirmed', 'already-confirmed'].includes(outcome.status)) {
+                  const previous = observedByKey.get(entry.key);
+                  if (previous?.verifyCustomerItem) {
+                    entry.verifiedWork = { itemId: entry.record.publication.receipt.itemId, caption: previous.caption, time: previous.time };
+                    observedByKey.set(entry.key, { ...previous, verifyCustomerItem: false });
+                  }
                   confirmedKeys.add(entry.key);
                   if (outcome.status === 'confirmed') confirmedCount++;
                   const taskSet = recheckByCategory.get(group.category) ?? new Set();
                   taskSet.add(taskId);
                   recheckByCategory.set(group.category, taskSet);
+                } else if (outcome?.workVerified && observedByKey.get(entry.key)?.verifyCustomerItem) {
+                  const previous = observedByKey.get(entry.key);
+                  entry.verifiedWork = { itemId: entry.record.publication.receipt.itemId, caption: previous.caption, time: previous.time };
+                  observedByKey.set(entry.key, { ...previous, verifyCustomerItem: false });
                 }
               }
             } catch (error) {
@@ -491,7 +564,7 @@ export async function auditPublicationReviewBatch({
                 const refreshedMap = await inspectTask(session.page, { taskId, taskTitle, creator, entries });
                 for (const entry of entries) {
                   const refreshed = refreshedMap.get(entry.key);
-                  if (refreshed) observedByKey.set(entry.key, refreshed);
+                  if (refreshed && !refreshed.verifyCustomerItem) observedByKey.set(entry.key, refreshed);
                 }
               } catch (error) {
                 console.warn(`星图客户确认后回读 ${category} 任务 ${taskId} 未完成：`, error.message);
@@ -507,12 +580,15 @@ export async function auditPublicationReviewBatch({
       for (const entry of entries) {
         checkedCount++;
         touchedKeys.push(entry.key);
-        const observed = observedByKey.get(entry.key) ?? null;
+        const review = observedByKey.get(entry.key);
+        const observed = review?.verifyCustomerItem ? null : review ?? null;
+        if (!observed) unreadKeys.push(entry.key);
         let writeback;
         try {
           writeback = await syncObservedStatus(entry, observed, write, writeReviewed);
         } catch (error) {
           errorCount++;
+          retryKeys.push(entry.key);
           checks[entry.key] = { ...checks[entry.key], nextAt: now() + 5 * 60 * 1000, terminal: false };
           console.warn(`飞书第 ${entry.row.row} 行审核状态回写待重试：`, error.message);
           continue;
@@ -532,14 +608,20 @@ export async function auditPublicationReviewBatch({
           rejectedWritten,
           effectiveStatus: tableStatus ?? entry.row.status,
           customerConfirmed: confirmedKeys.has(entry.key),
+          confirmationChecked: confirmationCheckedKeys.has(entry.key),
+          verifiedWork: entry.verifiedWork,
         });
         if (settled) settledCount++;
       }
       saveAudit(path, checks, touchedKeys);
     }
   } finally {
-    await Promise.all([...categorySessions.values()].map(session =>
-      session.reviewSpace?.finish({ keep: [] }).catch(() => {})));
+    try {
+      await Promise.all([...categorySessions.values()].map(session =>
+        session.reviewSpace?.finish({ keep: [] }).catch(() => {})));
+    } finally {
+      for (const release of releases) release();
+    }
   }
 
   return {
@@ -548,33 +630,78 @@ export async function auditPublicationReviewBatch({
     rejected: rejectedCount,
     settled: settledCount,
     errors: errorCount,
-    remainingDue: Math.max(0, due.length - selected.length),
+    ...(cycle ? { unread: unreadKeys.length, retryKeys: [...retryKeys, ...unreadKeys] } : {}),
+    remainingDue: Math.max(0, due.length - selected.length + lockedCount),
     updates,
   };
+}
+
+const scheduledBatchSize = 6;
+
+export async function runPublicationReviewCycle({ listKeys, runBatch, onBatch = () => {} }) {
+  const keys = await listKeys();
+  const totals = { planned: keys.length, batches: 0, checked: 0, confirmed: 0, rejected: 0, unread: 0, errors: 0, remaining: 0 };
+  const run = async (queue, retry) => {
+    const pending = [];
+    for (let cursor = 0; cursor < queue.length; cursor += scheduledBatchSize) {
+      const batch = queue.slice(cursor, cursor + scheduledBatchSize);
+      let report;
+      try {
+        report = await runBatch(batch);
+      } catch (error) {
+        report = { errors: batch.length, retryKeys: batch, error: error.message };
+      }
+      totals.batches++;
+      for (const field of ['checked', 'confirmed', 'rejected', 'unread', 'errors']) totals[field] += report[field] ?? 0;
+      pending.push(...(report.retryKeys ?? []));
+      onBatch({ number: totals.batches, retry, size: batch.length, ...report });
+    }
+    return pending;
+  };
+  const pending = await run(keys, false);
+  const remaining = await run([...new Set(pending)], true);
+  totals.remaining = new Set(remaining).size;
+  return totals;
+}
+
+function runBrowserPublicationReview(options, timeout) {
+  const marker = 'XINGTU_BATCH_AUDIT=';
+  const script = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
+    `const { auditPublicationReviewBatch } = await import(${JSON.stringify(import.meta.url)});\n` +
+    `console.log(${JSON.stringify(marker)} + JSON.stringify(await auditPublicationReviewBatch(${JSON.stringify(options)})));`;
+  const browserCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', script]);
+  const runner = spawnSync(browserCall.file, browserCall.args, {
+    encoding: 'utf8', env: { ...process.env, XINGTU_BRAND: activeBrandId }, timeout, maxBuffer: 4 * 1024 * 1024,
+    ...(browserCall.shell ? { shell: true } : {}),
+  });
+  const output = `${runner.stdout ?? ''}${runner.stderr ?? ''}`;
+  const line = output.split('\n').find(text => text.startsWith(marker));
+  if (runner.error || runner.status !== 0 || !line) {
+    throw runner.error ?? new Error(output.trim() || '星图批量巡检未返回结果');
+  }
+  const warnings = runner.stderr?.split('\n').filter(line => line.trim() && !line.startsWith(marker));
+  if (warnings?.length) console.warn(warnings.join('\n'));
+  return JSON.parse(line.slice(marker.length));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const cliArgs = extractBrandFromArgs(process.argv.slice(2)).argv;
   const forceAll = cliArgs.includes('--all');
   const batchArg = cliArgs.find(arg => arg.startsWith('--batch='));
-  const batchSize = forceAll ? Infinity : (batchArg ? Number(batchArg.split('=')[1]) : 18);
-  const marker = 'XINGTU_BATCH_AUDIT=';
-  const script = `globalThis.__XINGTU_BRAND__ = ${JSON.stringify(activeBrandId)};\n` +
-    `const { auditPublicationReviewBatch } = await import(${JSON.stringify(import.meta.url)});\n` +
-    `console.log(${JSON.stringify(marker)} + JSON.stringify(await auditPublicationReviewBatch({ forceAll: ${JSON.stringify(forceAll)}, batchSize: ${forceAll ? 'Infinity' : JSON.stringify(batchSize)} })));`;
-  const browserCall = resolveCommandInvocation(executable('browser'), ['nodejs', '-e', script]);
-  const runner = spawnSync(browserCall.file, browserCall.args, {
-    encoding: 'utf8',
-    env: { ...process.env, XINGTU_BRAND: activeBrandId },
-    timeout: forceAll ? 600_000 : 120_000,
-    maxBuffer: 4 * 1024 * 1024,
-    ...(browserCall.shell ? { shell: true } : {}),
-  });
-  const output = `${runner.stdout ?? ''}\n${runner.stderr ?? ''}`;
-  const line = output.split('\n').find(text => text.startsWith(marker));
-  if (runner.error || runner.status !== 0 || !line) {
-    console.error(runner.error ?? (output.trim() || '星图批量巡检未返回结果'));
-    process.exit(1);
+  const batchSize = forceAll ? null : (batchArg ? Number(batchArg.split('=')[1]) : 18);
+  try {
+    const result = await withPublicationReviewLock(() => cliArgs.includes('--scheduled')
+      ? runPublicationReviewCycle({
+        listKeys: async () => collectDuePublicationReviews(
+          readPublicationReceipts(), await readSheetTriggersAsync(), readAudit(auditPath), Date.now(), { cycle: true },
+        ).map(entry => entry.key),
+        runBatch: keys => runBrowserPublicationReview({ cycle: true, keys, batchSize: scheduledBatchSize }, 180_000),
+        onBatch: report => console.log(`巡检批次 ${JSON.stringify(report)}`),
+      })
+      : runBrowserPublicationReview({ forceAll, batchSize }, forceAll ? 600_000 : 120_000));
+    console.log(JSON.stringify(result));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
   }
-  console.log(line.slice(marker.length));
 }

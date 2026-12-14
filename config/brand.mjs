@@ -39,6 +39,7 @@ const zaowuzheDefaults = {
     token: 'IOUSs8gWCh46MbtrdVscSfTAnFh',
     feishuProfile: '',
     shareTasksAcrossSheets: true,
+    allowUnprotectedWriteback: true,
   },
   categories: {
     抛光: {

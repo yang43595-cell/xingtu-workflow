@@ -3,7 +3,7 @@
 export const runtimeFiles = [
   'config/brand.mjs', 'config/machine.mjs', 'config/workbook.mjs', 'adapters/redmagic.py',
   'browser.mjs', 'category.mjs', 'creator-post.mjs', 'customer-actions.mjs',
-  'draft-media.mjs', 'feishu-edit-events.mjs', 'publication-review.mjs', 'registration.mjs',
+  'draft-media.mjs', 'order-lock.mjs', 'feishu-edit-events.mjs', 'publication-review.mjs', 'registration.mjs',
   'run-from-sheet.mjs', 'sheet-trigger.mjs', 'source-api.mjs', 'source-api.py',
   'source-browser.mjs', 'supervise-sheet.mjs', 'task-form.mjs', 'workflow.mjs',
   '.agents/skills/xingtu-from-sheet/SKILL.md',

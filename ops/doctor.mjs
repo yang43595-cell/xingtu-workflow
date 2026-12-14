@@ -47,8 +47,8 @@ export function runDoctor() {
   if (process.argv.includes('--feishu')) {
     for (const [sheet, category] of Object.entries(activeSheets)) {
       try {
-        if (!readTriggerProtection(sheet)) throw new Error('回写列编辑保护未通过');
-        console.log(`${category}（${sheet}）飞书读取和列保护通过`);
+        if (!readTriggerProtection(sheet)) throw new Error('飞书回写条件检查未通过');
+        console.log(`${category}（${sheet}）飞书读取和回写条件检查通过`);
       } catch (error) {
         console.error(`${category}（${sheet}）飞书检查失败 ${error.message}`);
         process.exitCode = 1;

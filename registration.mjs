@@ -5,7 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 
-import { activeSheets, feishuProfile, shareTasksAcrossSheets, shareableSheets, sheets, workbookToken } from './config/workbook.mjs';
+import { activeSheets, allowUnprotectedWriteback, feishuProfile, shareTasksAcrossSheets, shareableSheets, sheets, workbookToken } from './config/workbook.mjs';
 export { workbookToken };
 export const triggerResults = {
   received: '收到', completed: '完成', queued: '已排队｜等待办理',
@@ -19,16 +19,17 @@ export const triggerResults = {
   feishuRetry: '飞书暂时不可用｜原单自动核验回写',
   ai: '待补资料｜填写是否含AI生成后重新触发', sourceError: '已暂停｜核对成片或下载结果',
   searchError: '已暂停｜任务查重或表单页面超时', browserError: '已暂停｜浏览器页面连接超时',
-  expired: '已暂停｜招募已截止', customerError: '已暂停｜核对星图任务或派单',
+  expired: '已暂停｜招募已截止', insufficientBalance: '已暂停｜星图客户账户余额不足', customerError: '已暂停｜核对星图任务或派单',
   enrollError: '已暂停｜核对达人报名', orderError: '已暂停｜核对客户订单',
   uploadError: '已暂停｜核对上传页或同单原片', publishError: '待核对｜先查原单投稿回执',
   stopped: '已暂停｜查看后台异常原因', interrupted: '已中断｜需核对原单回执',
   submitted: '完成｜已投稿', rejected: '完成｜审核拒绝，原因见流程状态',
 };
 const resultValues = new Set(Object.values(triggerResults));
-export const isValidTriggerResult = value => resultValues.has(value) ||
+const republishCompleted = value => /^重传已完成（第 \d+ 版）$/.test(value ?? '');
+export const isValidTriggerResult = value => resultValues.has(value) || republishCompleted(value) ||
   (typeof value === 'string' && /^(?:已暂停|卡审)｜[^\r\n]{1,90}$/.test(value));
-export const finishedTrigger = value => [triggerResults.completed, triggerResults.submitted, triggerResults.rejected].includes(value);
+export const finishedTrigger = value => republishCompleted(value) || [triggerResults.completed, triggerResults.submitted, triggerResults.rejected].includes(value);
 export const claimedTrigger = value => isValidTriggerResult(value) && value !== triggerResults.waitingId && !finishedTrigger(value);
 const workbookEndpoint = `/open-apis/sheets/v2/spreadsheets/${workbookToken}`;
 const valuesEndpoint = `${workbookEndpoint}/values`;
@@ -132,9 +133,11 @@ function cellText(value) {
   return value;
 }
 
+const withoutRepublishFeedback = value =>
+  String(cellText(value) ?? '').trim().replace(/｜(?:重传已完成|重传未完成|重传待核对)[^｜]*$/, '').trim();
+
 export function projectUnifiedLifecycleCell(rawValue) {
-  const value = cellText(rawValue);
-  const text = typeof value === 'string' ? value.trim() : String(value ?? '').trim();
+  const text = withoutRepublishFeedback(rawValue);
   if (!text) return { status: '', result: '' };
   if (isPostedPublicationStatus(text)) return { status: text, result: triggerResults.submitted };
   if (isRejectedPublicationStatus(text)) return { status: text, result: triggerResults.rejected };
@@ -163,7 +166,7 @@ export function formatUnifiedLifecycleCell(currentStatus, result) {
   return result;
 }
 
-export function parseRegistrationTable(values) {
+export function parseRegistrationTable(values, fallbackCategory = defaultCategory) {
   const [columns = [], ...rows] = values ?? [];
   const statusIndex = columns.findIndex(name => ['流程状态', '是否完成'].includes(name));
   const unifiedStatus = columns.indexOf('触发结果') < 0;
@@ -172,6 +175,7 @@ export function parseRegistrationTable(values) {
   const orderIndex = columns.indexOf('抖音订单 ID');
   const titleIndex = columns.indexOf('指定标题');
   const aiIndex = columns.indexOf('是否含AI生成');
+  const republishIndex = columns.indexOf('重新发布');
   const columnLetter = index => index < 0 ? undefined : String.fromCharCode(65 + index);
   const idIndex = columns.findIndex(name => ['id', '成片 ID', '红魔方成片 ID'].includes(name));
   const nameIndex = columns.findIndex(name => ['名称', '成片名称'].includes(name));
@@ -189,10 +193,11 @@ export function parseRegistrationTable(values) {
       const hasName = typeof rawName === 'string' ? Boolean(rawName.trim()) : Boolean(String(rawName ?? '').trim());
       const videoId = typeof row?.[idIndex] === 'string' ? row[idIndex].trim() : row?.[idIndex];
       const hasNumericVideoId = /^\d+$/.test(String(videoId ?? '').trim());
-      if (!hasName && !hasNumericVideoId) return [];
+      const republishAction = String(cellText(row?.[republishIndex]) ?? '').trim();
+      if (!hasName && !hasNumericVideoId && !republishAction) return [];
       const name = hasName ? (typeof rawName === 'string' ? rawName : String(rawName)) : '';
       const sequence = row[0];
-      const category = categoryIndex < 0 ? defaultCategory : String(cellText(row[categoryIndex]) ?? '').trim();
+      const category = categoryIndex < 0 ? fallbackCategory : String(cellText(row[categoryIndex]) ?? '').trim();
       const publicationMode = modeIndex >= 0 ? String(row[modeIndex] ?? '').trim() : '创建星图';
       const rawStatusCell = row[statusIndex] || '';
       const projected = unifiedStatus ? projectUnifiedLifecycleCell(rawStatusCell) : { status: rawStatusCell };
@@ -248,12 +253,14 @@ function withDefaultSheetCategory(rows, sheetId) {
 }
 
 function readRegistrationTable(sheetId = originalSheet) {
-  const table = parseRegistrationTable(readValues(registrationColumns, sheetId));
+  const sheetCategory = activeSheets[sheetId] ?? defaultCategory;
+  const table = parseRegistrationTable(readValues(registrationColumns, sheetId), sheetCategory);
   return { ...table, rows: withDefaultSheetCategory(table.rows, sheetId) };
 }
 
 async function readRegistrationTableAsync(sheetId = originalSheet) {
-  const table = parseRegistrationTable(await readValuesAsync(registrationColumns, sheetId));
+  const sheetCategory = activeSheets[sheetId] ?? defaultCategory;
+  const table = parseRegistrationTable(await readValuesAsync(registrationColumns, sheetId), sheetCategory);
   return { ...table, rows: withDefaultSheetCategory(table.rows, sheetId) };
 }
 
@@ -274,13 +281,14 @@ function triggerColumns(header) {
   return { checkbox, result, unified: legacyResult < 0 };
 }
 
-function parseSheetTriggers(sheetIds, valueRanges) {
+export function parseSheetTriggers(sheetIds, valueRanges) {
   return sheetIds.flatMap(sheetId => {
     const values = valueRanges.find(item => item.range.split('!')[0] === sheetId)?.values;
     rememberHeader(sheetId, values?.[0]);
     const { checkbox, result, unified } = triggerColumns(values?.[0]);
     const defaultCategory = activeSheets[sheetId];
-    return parseRegistrationTable(values).rows.map(entry => {
+    const republishIndex = values[0].indexOf('重新发布');
+    return parseRegistrationTable(values, defaultCategory ?? undefined).rows.map(entry => {
       const cells = values[entry.row - 1];
       const checked = [1, '1', true].includes(cells[checkbox]);
       return {
@@ -290,6 +298,8 @@ function parseSheetTriggers(sheetIds, valueRanges) {
         checked,
         result: unified ? entry.unifiedResult : cells[result],
         resultIndex: result,
+        republishAction: String(cellText(cells[republishIndex]) ?? '').trim(),
+        republishIndex,
         unifiedStatus: unified,
       };
     });
@@ -308,6 +318,35 @@ export async function readSheetTriggersAsync() {
   const ranges = sheetIds.map(id => id + '!' + registrationColumns).join(',');
   const { valueRanges } = await feishuAsync('GET', workbookEndpoint + '/values_batch_get', undefined, { ranges });
   return parseSheetTriggers(sheetIds, valueRanges);
+}
+
+function republishCell(row, sheetId, header) {
+  const index = header?.indexOf('重新发布') ?? -1;
+  if (index < 0) throw new Error('飞书登记表缺少「重新发布」列');
+  const cell = String.fromCharCode(65 + index) + row;
+  return { valueRange: { range: `${sheetId}!${cell}:${cell}`, values: [['']] } };
+}
+
+export function clearRepublishAction(row, sheetId = originalSheet, request = feishu) {
+  request('PUT', valuesEndpoint, republishCell(row, sheetId, readHeader(sheetId)));
+}
+
+export async function clearRepublishActionAsync(row, sheetId = originalSheet, request = feishuAsync) {
+  await request('PUT', valuesEndpoint, republishCell(row, sheetId, await readHeaderAsync(sheetId)));
+}
+
+export function writeRepublishFeedback(entry, message) {
+  const { sheetId, row } = entry;
+  const { result, unified } = triggerColumns(readHeader(sheetId));
+  const cell = String.fromCharCode(65 + result) + row;
+  const range = `${sheetId}!${cell}:${cell}`;
+  let value = message;
+  if (unified) {
+    const data = feishu('GET', `${valuesEndpoint}/${range}`);
+    const current = withoutRepublishFeedback(data.valueRange?.values?.[0]?.[0]);
+    value = `${current}｜${message}`;
+  }
+  feishu('PUT', valuesEndpoint, { valueRange: { range, values: [[value]] } });
 }
 
 export function writeSheetTrigger(row, result, sheetId = originalSheet) {
@@ -400,8 +439,11 @@ export function readTriggerProtection(sheetId = originalSheet) {
   const cached = protectionCache.get(sheetId);
   if (cached && cached.expiresAt > Date.now()) return true;
   const meta = feishu('GET', `${workbookEndpoint}/metainfo`, undefined, { extFields: 'protectedRange', user_id_type: 'open_id' });
-  const ranges = meta.sheets?.find(sheet => sheet.sheetId === sheetId)?.protectedRange ?? [];
+  const sheet = meta.sheets?.find(item => item.sheetId === sheetId);
+  if (!sheet) return false;
   const requiredCols = requiredWritebackColumns(readHeader(sheetId));
+  const ranges = sheet.protectedRange ?? [];
+  if (allowUnprotectedWriteback && !ranges.length) return true;
   const selected = matchingProtectedRanges(ranges, requiredCols);
   if (!selected) return false;
   const protectIds = selected.map(item => item.protectId).join(',');
@@ -436,8 +478,11 @@ export async function readTriggerProtectionAsync(sheetId = originalSheet) {
     feishuAsync('GET', `${workbookEndpoint}/metainfo`, undefined, { extFields: 'protectedRange', user_id_type: 'open_id' }),
     readHeaderAsync(sheetId),
   ]);
-  const ranges = meta.sheets?.find(sheet => sheet.sheetId === sheetId)?.protectedRange ?? [];
+  const sheet = meta.sheets?.find(item => item.sheetId === sheetId);
+  if (!sheet) return false;
   const requiredCols = requiredWritebackColumns(header);
+  const ranges = sheet.protectedRange ?? [];
+  if (allowUnprotectedWriteback && !ranges.length) return true;
   const selected = matchingProtectedRanges(ranges, requiredCols);
   if (!selected) return false;
   const protectIds = selected.map(item => item.protectId).join(',');
@@ -548,7 +593,7 @@ export function correctEyeSourceName(identity, name) {
     throw new Error('仅受管投放表登记允许按已核实的原片名称校正');
   }
   const values = readValues(registrationColumns, sheetId);
-  const { rows: parsed } = parseRegistrationTable(values);
+  const { rows: parsed } = parseRegistrationTable(values, activeSheets[sheetId]);
   const rows = withDefaultSheetCategory(parsed, sheetId);
   const sameId = rows.filter(row => String(row.videoId) === identity.videoId);
   const activeSameId = sameId.filter(row => row.sequence === identity.sequence || !isRejectedPublicationStatus(row.status));
@@ -573,7 +618,7 @@ export async function correctEyeSourceNameAsync(identity, name) {
     throw new Error('仅受管投放表登记允许按已核实的原片名称校正');
   }
   const values = await readValuesAsync(registrationColumns, sheetId);
-  const { rows: parsed } = parseRegistrationTable(values);
+  const { rows: parsed } = parseRegistrationTable(values, activeSheets[sheetId]);
   const rows = withDefaultSheetCategory(parsed, sheetId);
   const sameId = rows.filter(row => String(row.videoId) === identity.videoId);
   const activeSameId = sameId.filter(row => row.sequence === identity.sequence || !isRejectedPublicationStatus(row.status));
@@ -599,8 +644,8 @@ export async function correctSourceVideoIdAsync(identity, newVideoId) {
   }
   const cleanId = String(newVideoId).trim();
   const values = await readValuesAsync(registrationColumns, sheetId);
-  const { rows: parsed } = parseRegistrationTable(values);
-  const rows = parsed.map(row => ({ ...row, sheetId }));
+  const { rows: parsed } = parseRegistrationTable(values, activeSheets[sheetId]);
+  const rows = withDefaultSheetCategory(parsed, sheetId);
   if (rows.some(row => String(row.videoId) === cleanId)) {
     throw new Error(`成片 ID ${cleanId} 在本表已存在，不能自动替换`);
   }
@@ -680,7 +725,8 @@ export function sharedTaskSlot(values, category, taskId, usedTaskIds) {
     return index;
   }
   const mode = column('发布形式'), task = column('星图任务 ID');
-  const order = column('抖音订单 ID'), status = column('流程状态'), product = column('品类');
+  const order = column('抖音订单 ID'), status = column('流程状态');
+  const product = header.indexOf('品类');
   const name = column('成片名称'), video = column('红魔方成片 ID');
   const result = header.indexOf('触发结果');
   if (rows.some(row => row[task] === taskId) || usedTaskIds?.has(String(taskId))) return null;
@@ -689,12 +735,12 @@ export function sharedTaskSlot(values, category, taskId, usedTaskIds) {
     const projected = projectUnifiedLifecycleCell(row[status]);
     return !projected.status && (!projected.result || projected.result === triggerResults.waitingId);
   };
-  const eligible = row => (!row[product] || cellText(row[product]) === category) &&
+  const eligible = row => (product < 0 || !row[product] || cellText(row[product]) === category) &&
     !row[task] && !row[order] && emptyOrWaitingStatus(row) && (!row[mode] || row[mode] === '已有星图');
   let index = rows.findIndex(row => eligible(row) && (row[name] || row[video] || row[mode]));
   if (index < 0) index = rows.findIndex(eligible);
   if (index < 0) throw new Error(category + '投放表没有可同步的位置');
-  return { row: index + 2, mode, task, product, fillCategory: !rows[index][product] };
+  return { row: index + 2, mode, task, product, fillCategory: product >= 0 && !rows[index][product] };
 }
 
 function readBatchRanges(ranges) {
@@ -735,7 +781,7 @@ function buildShareAssignments(identity, taskId, tables, usedByCategory) {
   });
   const valueRanges = assignments.flatMap(({ sheet, category, slot }) => {
     const fields = [[slot.mode, '已有星图'], [slot.task, taskId]];
-    if (slot.fillCategory) fields.push([slot.product, category]);
+    if (slot.fillCategory && slot.product >= 0) fields.push([slot.product, category]);
     return fields.map(([column, value]) => {
       const cell = String.fromCharCode(65 + column) + slot.row;
       return { range: sheet + '!' + cell + ':' + cell, values: [[value]] };
@@ -744,9 +790,20 @@ function buildShareAssignments(identity, taskId, tables, usedByCategory) {
   const verifyRanges = assignments.map(({ sheet, slot }) => sheet + '!A' + slot.row + ':U' + slot.row);
   const matches = checks => assignments.every(({ sheet, category, slot }) => {
     const row = checks.get(sheet)?.[0];
-    return row?.[slot.task] === taskId && row[slot.mode] === '已有星图' && cellText(row[slot.product]) === category;
+    return row?.[slot.task] === taskId && row[slot.mode] === '已有星图' && (slot.product < 0 || cellText(row[slot.product]) === category);
   });
   return { assignments, valueRanges, verifyRanges, matches };
+}
+
+const sheetListEndpoint = `/open-apis/sheets/v3/spreadsheets/${workbookToken}/sheets/query`;
+
+// Open-ended ranges omit trailing blank rows, including freshly added rows.
+export function shareRanges(targets, { sheets }) {
+  return targets.map(([id, category]) => {
+    const count = sheets?.find(sheet => sheet.sheet_id === id)?.grid_properties?.row_count;
+    if (!Number.isSafeInteger(count) || count < 2) throw new Error(category + '投放表行数无法确认');
+    return id + '!A1:U' + count;
+  });
 }
 
 function shareCreatedTask(identity, taskId) {
@@ -754,7 +811,7 @@ function shareCreatedTask(identity, taskId) {
   const targets = Object.entries(shareableSheets)
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
   if (!targets.length) return;
-  const tables = readBatchRanges(targets.map(([sheet]) => sheet + '!' + registrationColumns));
+  const tables = readBatchRanges(shareRanges(targets, feishu('GET', sheetListEndpoint)));
   const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables, historicallyUsedTasksByCategory());
   if (!assignments.length) return;
   feishu('POST', workbookEndpoint + '/values_batch_update', { valueRanges });
@@ -766,7 +823,7 @@ async function shareCreatedTaskAsync(identity, taskId) {
   const targets = Object.entries(shareableSheets)
     .filter(([sheet]) => sheet !== (identity.sheetId ?? originalSheet));
   if (!targets.length) return;
-  const tables = await readBatchRangesAsync(targets.map(([sheet]) => sheet + '!' + registrationColumns));
+  const tables = await readBatchRangesAsync(shareRanges(targets, await feishuAsync('GET', sheetListEndpoint)));
   const { assignments, valueRanges, verifyRanges, matches } = buildShareAssignments(identity, taskId, tables, historicallyUsedTasksByCategory());
   if (!assignments.length) return;
   await feishuAsync('POST', workbookEndpoint + '/values_batch_update', { valueRanges });
@@ -914,8 +971,8 @@ export function setSubmittedPublication(identity, expected = '待发布') {
   return updateRegistrationStatus(identity, expected, '已投稿');
 }
 
-export function setSubmittedPublicationAsync(identity, expected = '待发布') {
-  return updateRegistrationStatusAsync(identity, expected, '已投稿');
+export function setSubmittedPublicationAsync(identity, expected = '待发布', order) {
+  return updateRegistrationStatusAsync(identity, expected, '已投稿', order);
 }
 
 export function isRejectedPublicationStatus(value) {

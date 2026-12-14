@@ -1,11 +1,10 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { claimOrderLock } from './order-lock.mjs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { accountFor, pricingFor } from './category.mjs';
 import { attachSpace, check, closeCompletedOrderPages, createBrowserSession, creatorDetailPath, creatorOrderSpaceFor, customerDetailPath, customerOrderSpaceFor, customerSpace, hasPath, openOrderSpace, orderPages, sourceSpace, xingtuOrigin } from './browser.mjs';
 import { createWorkflow, isLocallyCreatedTask, readOrderPageState, stages, stagesFor } from './workflow.mjs';
-import { prepareCustomerTask, publishCustomerTask, orderFromCustomer } from './customer-actions.mjs';
+import { isInsufficientCustomerBalanceError, prepareCustomerTask, publishCustomerTask, orderFromCustomer } from './customer-actions.mjs';
 import { verifyBrowserSource } from './source-browser.mjs';
 import { ensureApiSourceFile, fetchApiSource, removeApiSource, verifyApiSource } from './source-api.mjs';
 import { inspectCreatorOrder, prepareCreatorVideo, publishCreatorVideo } from './creator-post.mjs';
@@ -124,10 +123,10 @@ const operations = {
     if (creatorSpaceName) result.postingSpace = creatorSpaceName;
     return result.publishEnabled ? { receipt: result } : { stop: result };
   },
-  posted: async ({ space, openCreatorForPost, browser, context, commit, beforeCommit, clearPendingPublish, saveEditor, options }) => {
+  posted: async ({ space, openCreatorForPost, browser, context, commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo, options }) => {
     const target = openCreatorForPost ? await openCreatorForPost(context) : await space(accountFor(context).space);
     return publishCreatorVideo(target, context, {
-      commit, beforeCommit, clearPendingPublish, saveEditor, caption: options.caption,
+      commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo, caption: options.caption,
       withPublish: action => browser.withCreatorPublish(accountFor(context).creator, action),
     });
   },
@@ -149,10 +148,13 @@ function invokeWorkflow(workflow, command, payload) {
     : workflow.execute(command, payload);
 }
 
-async function postFromReady(workflow, row, identity, options, allow, space, actions, openCreatorForPost, browser) {
+async function postFromReady(workflow, row, identity, options, allow, space, actions, openCreatorForPost, browser, reprepareSource) {
   const target = { row, identity };
   let context = await invokeWorkflow(workflow, 'publish-prepare', target);
   if (!context.receipt) {
+    if (context.next === 'publish-begin' && allow.has('posted') && options.creatorLimitReached?.(context.account)) {
+      return { ...context, status: '今日抖音投稿已达上限', dailyLimitReached: true, next: 'posted' };
+    }
     let commit = allow.has('posted') && !context.pending;
     const clearPendingPublish = allow.has('posted') ? async evidenceText => {
       check(context.pending, '当前无待核实的投稿标记');
@@ -170,8 +172,39 @@ async function postFromReady(workflow, row, identity, options, allow, space, act
     const saveEditor = async editor => {
       context = await invokeWorkflow(workflow, 'publish-editor', { ...target, receipt: editor });
     };
+    const reprepareVideo = allow.has('posted') && reprepareSource && actions['video-ready'] ? async targetSpace => {
+      const activeSource = await reprepareSource(context, target);
+      const sheetCopy = context.videoTitle?.title;
+      const configuredCaption = context.videoTitle?.source === 'specified' ? undefined : options.caption;
+      const recordForUpload = {
+        row: context.row,
+        taskId: context.taskId,
+        taskTitle: context.taskTitle,
+        identity: { ...(context.identity ?? identity), orderId: context.orderId },
+        receipts: { 'source-verified': activeSource },
+        pending: null,
+        retryChecks: [],
+      };
+      const creatorSpaceName = context.postingSpace || targetSpace?.spaceName;
+      const outcome = await measure(options, 'video-ready', () => actions['video-ready']({
+        space,
+        creatorSpaceName,
+        record: recordForUpload,
+        commit: true,
+        beforeCommit: async () => {},
+        clearPendingRetry: undefined,
+        saveUploadSelection: async () => {},
+        sheetCopy,
+        caption: configuredCaption,
+        options,
+        browser,
+      }));
+      if (!outcome?.receipt) return outcome?.stop ?? { status: '待核实', stage: 'posted', taskId: context.taskId, orderId: context.orderId, videoId: context.videoId };
+      context = await invokeWorkflow(workflow, 'publish-editor', { ...target, receipt: outcome.receipt });
+      return outcome.receipt;
+    } : undefined;
     const result = await measure(options, 'posted', () =>
-      actions.posted({ space, openCreatorForPost, browser, context, commit, beforeCommit, clearPendingPublish, saveEditor, options }));
+      actions.posted({ space, openCreatorForPost, browser, context, commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo, options }));
     if (!result.platformStatus) return { ...context, ...result, next: 'posted' };
     context = await invokeWorkflow(workflow, 'publish-record', { ...target, receipt: result });
   }
@@ -202,22 +235,6 @@ async function settleOrderTask(task, destroy, skipForUserControl = false) {
   const shouldDestroy = destroy || await isBlankShellTask(task);
   if (shouldDestroy && typeof task.finish === 'function') await task.finish({ keep: [] });
   else if (typeof task.handOff === 'function') await task.handOff();
-}
-
-function claimOrder(directory, identity) {
-  const lockDirectory = join(directory, 'order-locks');
-  mkdirSync(lockDirectory, { recursive: true, mode: 0o700 });
-  const key = createHash('sha256').update(JSON.stringify([identity.sheetId, String(identity.videoId)])).digest('hex');
-  const db = new DatabaseSync(join(lockDirectory, key + '.sqlite'), { timeout: 0 });
-  try {
-    db.exec('BEGIN IMMEDIATE');
-  } catch (error) {
-    db.close();
-    if (error.errcode === 5) return null;
-    throw error;
-  }
-  // Keep the file stable so all processes contend for the same OS lock.
-  return () => db.close();
 }
 
 export async function runFromSheet(options = {}, { workflow = createWorkflow({ sheetId: options.sheetId }), actions = operations,
@@ -281,8 +298,9 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
   async function openCreatorForPost(context) {
     const parent = accountFor(context).space;
     if (!useOrderSpaces) return space(parent);
-    if (context.postingSpace) {
-      return ensureCreatorPages(context.postingSpace, parent);
+    const orderSpaceName = context.postingSpace || creatorName || creatorOrderSpaceFor(context);
+    if (orderSpaceName) {
+      return ensureCreatorPages(orderSpaceName, parent);
     }
     if (!spaces.has(parent)) spaces.set(parent, browser.space(parent).then(task => orderPages(task, options.onPageAction)));
     return spaces.get(parent);
@@ -310,6 +328,7 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
   let downloadSettled = false;
   let unpersistedDownload;
   let releaseForPreheat = false;
+  let releaseForDailyLimit = false;
   let releaseCustomer;
   const clearPostedSource = () => {
     try {
@@ -334,12 +353,28 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
     // Prevent unhandled rejection if an earlier stage throws before video-ready awaits it.
     backgroundDownload.catch(() => {});
   };
+  const reprepareSource = async (pubContext, target) => {
+    let currentSource = pubContext.sourceReceipt ?? sourceReceipt;
+    check(currentSource, '缺少同单已核实的原片回执，无法重开抖音上传');
+    const needsApiDownload = Boolean(
+      (currentSource.apiMedia && !currentSource.apiFile) ||
+      (currentSource.apiFile?.path && !existsSync(currentSource.apiFile.path))
+    );
+    if (needsApiDownload) {
+      const downloaded = await measure(options, 'source-download', () =>
+        ensureSourceFile({ ...currentSource, apiFile: undefined }, { identity: pubContext.identity ?? targetIdentity }, {}));
+      const updated = await invokeWorkflow(workflow, 'publish-source', { ...target, receipt: downloaded });
+      currentSource = updated.sourceReceipt ?? downloaded;
+    }
+    sourceReceipt = currentSource;
+    return currentSource;
+  };
   const publish = async (recordRow, recordIdentity) => {
     options.onStage?.('posted');
     let result;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        result = await postFromReady(workflow, recordRow, recordIdentity, options, allow, space, actions, openCreatorForPost, browser);
+        result = await postFromReady(workflow, recordRow, recordIdentity, options, allow, space, actions, openCreatorForPost, browser, reprepareSource);
       } catch (error) {
         if (attempt || !options.canRetryPublication ||
             /control of this task space is with the user|正由用户控制/i.test(error.message) ||
@@ -351,6 +386,7 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
       if (attempt || result.status !== '待核实' || !result.pending || !await options.canRetryPublication?.()) break;
     }
     posted = result.status === '已投稿' || isRejectedPublicationStatus(result.status);
+    releaseForDailyLimit = Boolean(result.dailyLimitReached);
     return result;
   };
   try {
@@ -361,7 +397,7 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
         targetIdentity = planned.identity;
         if (!targetIdentity) return planned;
       }
-      releaseOrder = claimOrder(workflow.directory, targetIdentity);
+      releaseOrder = claimOrderLock(workflow.directory, targetIdentity.sheetId, String(targetIdentity.videoId));
       if (!releaseOrder) return { status: '同一原单正在办理', busyOrder: true };
     }
     let record = await measure(options, 'start', () => invokeWorkflow(workflow, 'start', { row, identity: targetIdentity }));
@@ -584,8 +620,10 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
     throw error;
   } finally {
     const userControlled = isUserControlError(failure);
-    const destroyCustomer = Boolean(!userControlled && (customerWorkDone || posted || releaseForPreheat) && typeof customerTask?.finish === 'function');
-    const destroyCreator = Boolean(!userControlled && (posted || releaseForPreheat) && typeof creatorTask?.finish === 'function');
+    const releaseForInsufficientBalance = isInsufficientCustomerBalanceError(failure);
+    const releaseEphemeral = posted || releaseForPreheat || releaseForDailyLimit;
+    const destroyCustomer = Boolean(!userControlled && (customerWorkDone || releaseEphemeral || releaseForInsufficientBalance) && typeof customerTask?.finish === 'function');
+    const destroyCreator = Boolean(!userControlled && releaseEphemeral && typeof creatorTask?.finish === 'function');
     try {
       if (backgroundDownload && (failure || releaseForPreheat)) {
         if (!downloadSettled) downloadAbort?.abort();
@@ -611,10 +649,12 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
         }
       }
       if (posted) clearPostedSource();
-      if (!userControlled && (posted || releaseForPreheat)) {
+      if (!userControlled && releaseEphemeral) {
         await Promise.all([...spaces.keys()]
           .filter(name => !(name === customerSpace && destroyCustomer) && !(name === creatorAnchor && destroyCreator))
           .map(name => closePages(name)));
+      } else if (!userControlled && releaseForInsufficientBalance) {
+        if (!destroyCustomer) await closePages(customerSpace);
       } else if (!userControlled && wholeOrder) {
         await Promise.all([...spaces.values()].map(async opening => {
           try {
@@ -630,14 +670,14 @@ export async function runFromSheet(options = {}, { workflow = createWorkflow({ s
       releaseCustomer?.();
       if (customerTask) {
         try {
-          await settleOrderTask(customerTask, customerWorkDone || posted || releaseForPreheat, userControlled);
+          await settleOrderTask(customerTask, customerWorkDone || releaseEphemeral || releaseForInsufficientBalance, userControlled);
         } catch (error) {
           if (!isUserControlError(error)) console.error('本单客户临时空间收尾未完成：', error.message);
         }
       }
       if (creatorTask) {
         try {
-          await settleOrderTask(creatorTask, posted || releaseForPreheat, userControlled);
+          await settleOrderTask(creatorTask, releaseEphemeral, userControlled);
         } catch (error) {
           if (!isUserControlError(error)) console.error('本单达人临时空间收尾未完成：', error.message);
         }

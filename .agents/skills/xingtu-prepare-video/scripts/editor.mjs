@@ -161,12 +161,24 @@ async function addTopic(page, topic) {
   throw new Error(`话题 ${topic} 尚未生效，请在编辑器确认后续跑`, { cause: lastError });
 }
 
+async function replaceDescription(page, text) {
+  try {
+    await page.fill(descriptionSelector, text);
+  } catch (error) {
+    if (!/page\.fill did not accept the text/i.test(error.message)) throw error;
+    await page.click(descriptionSelector);
+    await page.press(descriptionSelector, 'ControlOrMeta+A');
+    await page.press(descriptionSelector, 'Backspace');
+    if (text) await page.keyboard.insertText(text);
+  }
+}
+
 async function fillCaption(page, caption) {
   const [opening, ...rest] = caption.split(/(#[\p{L}\p{M}\p{N}_]+)/gu);
   for (let pass = 0; pass < 2; pass++) {
     try {
-      if (pass > 0) await page.fill(descriptionSelector, '');
-      await page.fill(descriptionSelector, opening);
+      if (pass > 0) await replaceDescription(page, '');
+      await replaceDescription(page, opening);
       for (let index = 0; index < rest.length; index += 2) {
         await addTopic(page, rest[index]);
         const text = rest[index + 1];

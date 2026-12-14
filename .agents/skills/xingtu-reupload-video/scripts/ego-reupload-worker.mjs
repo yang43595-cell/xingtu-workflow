@@ -3,7 +3,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import {
   button, check, exactText, openCreatorTask, openOrderSpace, orderPages, snapshot, visible,
 } from '../../../../browser.mjs';
-import { openUpload, waitForPreview } from '../../../../creator-post.mjs';
+import { observeCreatorWorks, openUpload, rejectedWorkStatus, saveDefaultCover, waitForPreview } from '../../../../creator-post.mjs';
 import {
   matchesCaption, prepareVerifiedEditor, readEditor, verifyEditorContext,
 } from '../../xingtu-prepare-video/scripts/editor.mjs';
@@ -31,52 +31,6 @@ function publishEnabled() {
   return controls.length === 1 && !controls[0].disabled && controls[0].getAttribute('aria-disabled') !== 'true';
 }
 
-function checkedCoverPreviews(contents) {
-  const start = contents.indexOf('text "设置封面"');
-  const end = contents.indexOf('text "作品描述"');
-  if (start < 0 || end < start) return null;
-  const previews = contents.slice(start, end);
-  if (previews.includes('text "选择封面"')) return null;
-  if (!/\bimage\b[\s\S]{0,220}text "竖封面3:4"[\s\S]{0,420}\bimage\b[\s\S]{0,260}text "横封面4:3"/.test(previews)) return null;
-  return previews.includes('封面不佳') ? ['平台提示封面不佳'] : [];
-}
-
-function coverStep(contents) {
-  if (contents.includes('text "横封面预览（4:3）"') && contents.includes(button('完成'))) return 'horizontal';
-  if (contents.includes('text "竖封面预览（3:4）"') && contents.includes(button('设置横封面'))) return 'vertical';
-  return null;
-}
-
-async function saveDefaultCover(page) {
-  const before = await snapshot(page);
-  const step = coverStep(before);
-  const existing = checkedCoverPreviews(before);
-  if (existing && !step) return existing;
-  if (!step) {
-    const cards = [...before.matchAll(/text "选择封面"\s+text "(竖封面3:4|横封面4:3)"/g)];
-    if (cards.length === 2 && cards[0][1] === '竖封面3:4') {
-      await page.click(`${exactText('选择封面')} >> nth=0`, { label: '打开默认竖封面' });
-    } else {
-      check(before.includes('text "竖封面3:4"') && before.includes('text "横封面4:3"'), '未核实两种默认封面入口');
-      await page.click(exactText('竖封面3:4'), { label: '打开默认竖封面' });
-    }
-  }
-  if (step !== 'horizontal') {
-    await page.waitForSelector(button('设置横封面'), visible);
-    await page.click(button('设置横封面'), { label: '采用默认竖封面' });
-  }
-  await page.waitForSelector(exactText('横封面预览（4:3）'), visible);
-  await page.click(button('完成'), { label: '保存默认双封面' });
-  await page.waitForSelector(button('设置竖封面'), { state: 'hidden', timeout: visible.timeout });
-  const deadline = Date.now() + 6000;
-  do {
-    const confirmed = checkedCoverPreviews(await snapshot(page));
-    if (confirmed) return confirmed;
-    await pause(300);
-  } while (Date.now() < deadline);
-  throw new Error('保存后未核实竖、横两张封面预览');
-}
-
 async function setDeclaration(page, declaration) {
   const label = declaration === 'ai' ? '内容由AI生成' : '无需添加自主声明';
   const contents = await snapshot(page);
@@ -93,28 +47,6 @@ async function setDeclaration(page, declaration) {
     '自主声明未回读到本单指定值',
   );
   return label;
-}
-
-async function waitForDouyinPublishAccepted(page, timeout = 12000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    try {
-      const url = URL.parse(await page.url());
-      if (!url || url.pathname !== editorPath) return true;
-      const accepted = await page.evaluate(() => {
-        const text = document.body?.innerText ?? '';
-        if (/发布成功|投稿成功|作品提交成功/.test(text)) return true;
-        const buttons = [...document.querySelectorAll('button')]
-          .filter(b => b.innerText.trim() === '发布' && b.getClientRects().length > 0);
-        return buttons.length === 0;
-      });
-      if (accepted) return true;
-    } catch {
-      return true;
-    }
-    await pause(250);
-  }
-  return false;
 }
 
 function formatBeijingTime(epochSeconds) {
@@ -145,9 +77,48 @@ async function fetchStarWorkList(page, count = 15) {
     `/janus/douyin/creator/pc/work_list?status=0&count=${count}&max_cursor=0&scene=star_atlas`,
     { method: 'GET', timeout: 8000 },
   );
-  if (!response?.ok) return [];
+  check(response?.ok, '抖音作品列表读取失败');
   const parsed = JSON.parse(response.body);
-  return parsed?.aweme_list ?? [];
+  check(parsed?.status_code === 0 || Array.isArray(parsed?.aweme_list), '抖音作品列表回执异常');
+  return parsed.aweme_list ?? [];
+}
+
+function workId(item) {
+  return String(item?.status?.aweme_id ?? item?.item_id ?? '');
+}
+
+function readPublishNotice() {
+  const fulfillment = (document.body?.innerText ?? '').split('\n')
+    .map(line => line.trim()).find(line => /^履约状态异常(?:$|[：:。\s])/.test(line));
+  if (fulfillment) return fulfillment.slice(0, 95);
+  const notices = [...document.querySelectorAll('[role="alert"], [role="dialog"], [class*="Toast"], [class*="toast"]')]
+    .filter(node => node.getClientRects().length > 0)
+    .flatMap(node => (node.innerText ?? '').split('\n').map(line => line.trim()));
+  return notices.find(line =>
+    /发布失败|投稿失败|投稿次数.*上限|发布作品数.*上限|发布频繁|重复投稿|请.*(?:确认|勾选|选择|完成).*后.*发布/.test(line)
+  )?.slice(0, 95) ?? null;
+}
+
+export async function verifyReuploadSubmission(page, { previousIds, startedAt, caption },
+  { readWorks = fetchStarWorkList, wait = pause, validateWork = async () => true } = {}) {
+  let notice = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const [works, currentNotice] = await Promise.all([
+      readWorks(page, 15).catch(() => []),
+      page.evaluate(readPublishNotice).catch(() => null),
+    ]);
+    notice = currentNotice || notice;
+    const matches = works.filter(item => {
+      const id = workId(item);
+      return id && !previousIds.has(id) && Number(item?.create_time ?? 0) >= startedAt - 2 &&
+        normalizeText(item?.desc) === normalizeText(caption);
+    });
+    if (matches.length === 1 && await validateWork(matches[0])) return matches[0];
+    check(matches.length < 2, '发布后出现多条同文案的新作品，原单投稿回执待核对');
+    if (attempt < 7) await wait(1700);
+  }
+  if (notice) throw new Error(`抖音投稿提示：${notice}（未核实本次新作品）`);
+  throw new Error('点击「发布」后未核实到本次新作品，请核对原单；不要重复点击发布');
 }
 
 function extractEditorTaskTitle(contents) {
@@ -176,6 +147,50 @@ async function resolveUploadViaXingtu(pages, { taskId, expectedTaskTitle, creato
   check(resolvedTitle, `未能从星图任务 ${taskId} 详情页读取任务名称`);
   const opened = await openUpload(pages, detail, taskId, resolvedTitle, creator, { expectedOrder: expectedOrderId });
   return { page: opened.page, orderId: opened.orderId, taskTitle: resolvedTitle };
+}
+
+const reuploadInProgress = /^(?:平台审核中|视频审核中|作品审核中|审核中|待审核|审核中，请稍候|客户确认中|待客户审核|视频待发布|待视频发布)$/;
+const normalizedCaption = value => value?.replace(/\s+/g, '');
+
+export function classifyReuploadEligibility(works, { caption, time, orderId, itemId, canSubmit }) {
+  const compatible = works?.filter(work => !work.orderIds?.some(id => id !== orderId));
+  if (!compatible) return { state: 'unknown' };
+  if (!compatible.length) {
+    return { state: !works.length && !itemId && !time && canSubmit ? 'allowed' : 'unknown' };
+  }
+  const bound = compatible.filter(work => (time && caption && work.time === time &&
+    normalizedCaption(work.caption) === normalizedCaption(caption)) ||
+    (!time && orderId && work.orderIds?.includes(orderId)));
+  if (bound.length !== 1 || !bound[0].time) return { state: 'unknown' };
+  const [latest] = bound;
+  // Newer cards may be manual uploads. Never claim them as this order's receipt.
+  if (compatible.some(work => work.time && work.time > latest.time)) {
+    return { state: 'unknown', newerWork: true };
+  }
+  if (compatible.some(work => work !== latest && (!work.time || work.time >= latest.time))) return { state: 'unknown' };
+  const observed = { status: latest.status, time: latest.time, itemId };
+  if (reuploadInProgress.test(latest.status ?? '')) return { state: 'pending', ...observed };
+  if (!rejectedWorkStatus.test(latest.status ?? '') &&
+      !/^(?:审核通过|已发布|已完成发布|结果公示中|已完成|已结束|已结算|已删除)$/.test(latest.status ?? '')) {
+    return { state: 'unknown', ...observed };
+  }
+  return { state: canSubmit ? 'allowed' : 'blocked', ...observed };
+}
+
+export async function inspectReuploadEligibility({ spaceName, parentSpace, taskId, taskTitle, creator, proof }) {
+  const space = await openOrderSpace(spaceName, parentSpace, { create: true });
+  try {
+    const task = orderPages(space);
+    const detail = await openCreatorTask(task, taskId, taskTitle, creator, 8000);
+    const works = await observeCreatorWorks(detail, 6000);
+    const canSubmit = await detail.evaluate(() => [...document.querySelectorAll('button, a, [role="button"]')]
+      .some(node => /^(立即投稿|重新投稿|重新发布)$/.test(node.innerText?.trim() ?? '') &&
+        node.getClientRects().length > 0 && !node.disabled && node.getAttribute('aria-disabled') !== 'true' &&
+        !node.classList.contains('is-disabled')));
+    return classifyReuploadEligibility(works, { ...proof, canSubmit });
+  } finally {
+    await space.finish({ keep: [] });
+  }
 }
 
 async function selectAndAwaitVideo(page, { sourcePath, sourceBytes, sourceMtimeMs, orderId }) {
@@ -254,6 +269,8 @@ export async function runBrowserReupload(payload) {
   // Dedicated space prefix ('重传投稿-') prevents background xingtu-sheet-runtime from reclaiming the space mid-upload.
   const task = await openOrderSpace(spaceName, parentSpace, { create: true });
   let keepOpenForUser = false;
+  let fulfillmentBlocked = false;
+  let publishAttempted = false;
   try {
     const pages = orderPages(task);
     let page;
@@ -289,11 +306,6 @@ export async function runBrowserReupload(payload) {
       throw new Error(`抖音当前登录账号为「${user.nickname}」，与目标品类达人「${creator}」不一致`);
     }
 
-    const beforeWorks = await fetchStarWorkList(page, 15).catch(() => []);
-    const beforeAwemeIds = new Set(
-      beforeWorks.map(item => item?.status?.aweme_id ?? (item?.item_id ? String(item.item_id) : null)).filter(Boolean),
-    );
-
     await selectAndAwaitVideo(page, { sourcePath, sourceBytes, sourceMtimeMs, orderId });
 
     let editorSnap = await snapshot(page);
@@ -321,6 +333,9 @@ export async function runBrowserReupload(payload) {
       check(taskTitle, `未能从抖音编辑页星图卡片识别任务名称（order_id=${orderId}）`);
     }
     await verifyEditorContext(page, { taskTitle, orderId, creator });
+    const initialNotice = await page.evaluate(readPublishNotice);
+    fulfillmentBlocked = Boolean(initialNotice?.startsWith('履约状态异常'));
+    check(!fulfillmentBlocked, '抖音星图任务卡提示「履约状态异常」，原订单暂不可重传');
 
     const editor = await prepareVerifiedEditor(page, {
       taskTitle, orderId, creator, category,
@@ -351,28 +366,40 @@ export async function runBrowserReupload(payload) {
       };
     }
 
-    const publishStartedSec = Math.floor(Date.now() / 1000);
-    await page.click(publishButton, { label: '发布该单抖音作品' });
-    const accepted = await waitForDouyinPublishAccepted(page, 12000);
-    check(accepted, '点击「发布」后页面仍停留在编辑态，请核对是否有平台弹窗拦截');
-
-    let matchedWork = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      await pause(attempt === 0 ? 2500 : 1800);
-      const afterWorks = await fetchStarWorkList(page, 12).catch(() => []);
-      matchedWork = afterWorks.find(item => {
-        const id = item?.status?.aweme_id ?? (item?.item_id ? String(item.item_id) : null);
-        if (!id) return false;
-        const isNewId = !beforeAwemeIds.has(id);
-        const recentEnough = Number(item?.create_time ?? 0) >= publishStartedSec - 15;
-        const captionMatches = normalizeText(item?.desc) === normalizeText(editor.caption);
-        return (isNewId && captionMatches) || (isNewId && recentEnough) || (recentEnough && captionMatches);
-      });
-      if (matchedWork) break;
+    const previousIds = new Set((await fetchStarWorkList(page, 15)).map(workId).filter(Boolean));
+    const finalNotice = await page.evaluate(readPublishNotice);
+    fulfillmentBlocked = Boolean(finalNotice?.startsWith('履约状态异常'));
+    check(!fulfillmentBlocked, '抖音星图任务卡提示「履约状态异常」，原订单暂不可重传');
+    const startedAt = Math.floor(Date.now() / 1000);
+    let clickError;
+    try {
+      publishAttempted = true;
+      await page.click(publishButton, { label: '发布该单抖音作品' });
+    } catch (error) {
+      if (/control of this task space is with the user|task is under user control|正由用户控制/i.test(error.message)) throw error;
+      clickError = error;
     }
-
-    const awemeId = matchedWork?.status?.aweme_id ?? (matchedWork?.item_id ? String(matchedWork.item_id) : null);
-    const createTime = Number(matchedWork?.create_time ?? publishStartedSec);
+    let detail;
+    const validateWork = async work => {
+      const url = URL.parse(await page.url().catch(() => ''));
+      if (!clickError && url?.origin === douyinOrigin && url.pathname !== editorPath) return true;
+      // When the editor stays open, the account-level list alone cannot distinguish concurrent orders.
+      detail ??= await openCreatorTask(pages, taskId, taskTitle, creator, 8000).catch(() => null);
+      if (!detail) return false;
+      const publishedAt = formatBeijingTime(Number(work.create_time));
+      const confirmed = await observeCreatorWorks(detail, 4000).catch(() => null);
+      const matching = (confirmed ?? []).filter(card => card.time === publishedAt &&
+        normalizeText(card.caption) === normalizeText(editor.caption) &&
+        (!card.orderIds?.length || card.orderIds.every(id => id === orderId)));
+      return matching.length === 1;
+    };
+    const matchedWork = await verifyReuploadSubmission(page, { previousIds, startedAt, caption: editor.caption },
+      { validateWork }).catch(error => {
+        if (clickError) throw new Error(`${error.message}（发布按钮响应：${clickError.message.split('\n')[0]}）`, { cause: clickError });
+        throw error;
+      });
+    const awemeId = workId(matchedWork);
+    const createTime = Number(matchedWork.create_time ?? startedAt);
     const publishedAt = formatBeijingTime(createTime);
     const isStar = Boolean(matchedWork?.star_atlas_info);
 
@@ -401,8 +428,16 @@ export async function runBrowserReupload(payload) {
       },
     };
   } catch (error) {
-    // Preserve page on login prompt or unexpected error so user/agent can inspect, per ego-browser guide.
-    await task.handOff().catch(() => {});
+    // A confirmed platform block before clicking publish requires no browser action.
+    // Preserve other failures, including uncertain submission results, for inspection.
+    if (payload.autoRetry && !publishAttempted && !keepOpenForUser && !fulfillmentBlocked &&
+        !/登录|滑块|验证码|用户控制|under user control|control of this task space/i.test(error.message) &&
+        /timed out|timeout|was closed|wasn't found|封面预览|上传失败|预览未就绪|网络异常/i.test(error.message)) {
+      await task.finish({ keep: [] });
+      return { outcome: 'retry-before-publish', message: error.message };
+    }
+    if (fulfillmentBlocked) await task.finish({ keep: [] }).catch(() => {});
+    else await task.handOff().catch(() => {});
     throw error;
   }
 }

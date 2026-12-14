@@ -15,6 +15,17 @@
       ],
       "timeout": 2
     },
+    "xingtu-publication-review": {
+      "name": "星图作品审核巡检",
+      "worker": "{worker}",
+      "use": "command",
+      "command": [
+        "node",
+        "{cwd}/publication-review.mjs",
+        "--scheduled"
+      ],
+      "timeout": 360
+    },
     "xingtu-sheet-browser": {
       "name": "星图登记表后台浏览器",
       "worker": "{worker}",
@@ -64,6 +75,20 @@
         ]
       },
       "group": "读取星图登记表触发",
+      "channels": [
+        "desktop"
+      ],
+      "tell": "never"
+    },
+    {
+      "name": "巡检星图作品审核",
+      "when": {
+        "cron": "*/10 * * * *"
+      },
+      "to": "xingtu-publication-review",
+      "cwd": "{runtime}",
+      "prompt": "检查到期星图作品审核，回写飞书，确认同版作品内容审核和巨量千川预审通过且待客户确认的视频。",
+      "maxActive": 1,
       "channels": [
         "desktop"
       ],
@@ -125,7 +150,7 @@
       },
       "to": "xingtu-sheet-review",
       "cwd": "{runtime}",
-      "prompt": "逐条核对事件 detail 中的子表 ID、行号、成片 ID、步骤、提交状态和错误。适用于所有已接入自动触发的品类。事件 detail 已由刚完成飞书回读的执行进程附带 verifiedSheet（当前勾选、流程状态、触发结果、AI 声明、发布形式与任务 ID）及本地 completed/pending 回执；后台只读无网沙盒内直接依据 detail 中的 verifiedSheet 与 .xingtu-local/receipt.json 本地回执核对即可，不要因 lark-cli 无法联网而阻塞或放弃恢复。事件带 recovery 时，按原单回执判断是否可续办：发布回执已保存但飞书 ID 同步失败，或可按已核对的阶段恢复页面、投稿入口及已选片的上传编辑会话（pending 为 false 或 video-ready），且没有待确认的最终发布提交。可恢复时在 agent-autoloop 代码块的 events 中回传一条事件：id 为 recovery.reviewId 加 -resume，type 为 order.resume-reviewed，subject 沿用原事件，summary 为按同一原单续办，detail 为 JSON 字符串，精确复制原 detail 的 sheetId、row、videoId 并加 reviewId（取 recovery.reviewId）。即使事件同时带 automaticRetry，只要带 recovery 且符合上述安全续办条件，仍优先立即回传 order.resume-reviewed 提前恢复，不提问也不发通知。仅当事件无 recovery 但有 automaticRetry 时，原单由脚本定时退避重查，仅报告确需人工介入的阻塞，不重新排队。缺少 recovery、已恢复过、身份不明、最终发布提交结果不明或需用户处理时不发恢复事件。其余确有人工阻塞的用 notice 报告；仅需本人扫码、授权或补资料时用 ask 并避免重复卡片。不要直接运行写入、浏览器提交或修改代码。",
+      "prompt": "逐条核对事件 detail 中的子表 ID、行号、成片 ID、步骤、提交状态和错误。适用于所有已接入自动触发的品类。业务上软膜、抛光、眼膜跨子表以「已有星图」共用同一个星图任务 ID（各品类绑定各自独立的达人账号，星图任务标题保留发起品类前缀如「软膜-…」）属于标准多品复用设计，绝非任务归属冲突或串单，不得因此拦截恢复或发送归属核对通知；仅当同一子表（同一达人账号）内部不同成片重复绑定同一笔已完结订单或同一成片 ID 在同表重复发单时才算冲突。事件 detail 已由刚完成飞书回读的执行进程附带 verifiedSheet（当前勾选、流程状态、触发结果、AI 声明、发布形式与任务 ID）及本地 completed/pending 回执；后台只读无网沙盒内直接依据 detail 中的 verifiedSheet 与 .xingtu-local/receipt.json 本地回执核对即可，不要因 lark-cli 无法联网而阻塞或放弃恢复。若 recovery.action 为 republish-precommit，核对事件中的任务、订单和本地原投稿回执，以及报错明确为发布前双封面校验失败。当前仍是同一笔原单且无新版提交证据时，按下述 order.resume-reviewed 格式回传，脚本会复核飞书并按原重传方式续办一次。事件带 recovery 时，按原单回执判断是否可续办：发布回执已保存但飞书 ID 同步失败，或可按已核对的阶段恢复页面、投稿入口及已选片的上传编辑会话（pending 为 false 或 video-ready），且没有待确认的最终发布提交。可恢复时在 agent-autoloop 代码块的 events 中回传一条事件：id 为 recovery.reviewId 加 -resume，type 为 order.resume-reviewed，subject 沿用原事件，summary 为按同一原单续办，detail 为 JSON 字符串，精确复制原 detail 的 sheetId、row、videoId 并加 reviewId（取 recovery.reviewId）。即使事件同时带 automaticRetry，只要带 recovery 且符合上述安全续办条件，仍优先立即回传 order.resume-reviewed 提前恢复，不提问也不发通知。仅当事件无 recovery 但有 automaticRetry 时，原单由脚本定时退避重查，仅报告确需人工介入的阻塞，不重新排队。当 error 明确提示星图达人账号或客户账号登录已失效、滑块验证或扫码时，用 ask（避免与 open 中已有同账号登录卡片重复）直白提醒用户在 Ego Lite 对应空间完成登录。缺少 recovery、已恢复过、身份不明、最终发布提交结果不明或需用户处理时不发恢复事件。其余确有人工阻塞的用 notice 报告；仅需本人扫码、授权或补资料时用 ask 并避免重复卡片。不要直接运行写入、浏览器提交或修改代码。",
       "emits": {
         "source": "xingtu-sheet",
         "types": ["order.resume-reviewed"]

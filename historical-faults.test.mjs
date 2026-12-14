@@ -3,8 +3,10 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { applyAsCreator } from './.agents/skills/xingtu-apply-as-creator/scripts/apply.mjs';
+import { applyAsCreator, confirmMaterialAdAgreement } from './.agents/skills/xingtu-apply-as-creator/scripts/apply.mjs';
 import { captionFor } from './.agents/skills/xingtu-prepare-video/scripts/editor.mjs';
+import { isLoggedOutXingtuTab, openCreatorTask, orderPages, readCreatorTask, submissionUrl } from './browser.mjs';
+import { openUpload, publishCreatorVideo } from './creator-post.mjs';
 import { isTransientFeishuError, originalSheet, parseRegistrationTable, triggerResults as R } from './registration.mjs';
 import { runFromSheet } from './run-from-sheet.mjs';
 import { createSheetTrigger, shouldEscalateReviewToCodex } from './sheet-trigger.mjs';
@@ -32,8 +34,9 @@ function editorStub(sheetCopy, orderId, taskTitle) {
   };
 }
 
-test('历史漏网瞬态异常全集（22 类线上真实报错签名）无需人工或 AI 重复触发即可自动冷却自愈至已投稿', async t => {
+test('历史漏网瞬态异常全集（23 类线上真实报错签名）无需人工或 AI 重复触发即可自动冷却自愈至已投稿', async t => {
   const historicalCases = [
+    { stage: 'enrolled', status: '', error: "'Page.navigate' wasn't found" },
     { stage: 'form-ready', status: '', error: 'page.reload timed out after 15000ms waiting for load' },
     { stage: 'enrolled', status: '', error: 'page.click timed out after 3005ms: Locator loc=role:button[name="我要报名"] matched 0 elements' },
     { stage: 'assigned', status: '', error: 'page.click failed: Locator text="【SZY组】10.26 金霖" matched 0 elements. The page has been idle for 15s' },
@@ -501,6 +504,45 @@ test('批次进程意外崩溃残留多单 PID、死进程遗留回执 lock 文�
   assert.equal(rows[3].result, R.submitted);
 });
 
+test('达人报名只在获授权且素材投广协议弹出时勾选并同意', async () => {
+  const dialog = '[role="dialog"][aria-label="素材投广授权协议"]';
+  const checkbox = `${dialog} input[type="checkbox"]`;
+  const agree = `${dialog} .btn-agree`;
+  let visible = false;
+  let checked = false;
+  const clicked = [];
+  const page = {
+    evaluate: async (_predicate, selector) => {
+      assert.ok([dialog, checkbox].includes(selector));
+      return selector === dialog ? visible : checked;
+    },
+    click: async selector => {
+      clicked.push(selector);
+      if (selector === checkbox) checked = true;
+      if (selector === agree) visible = false;
+    },
+    waitForFunction: async (_predicate, selectors) => {
+      assert.deepEqual(selectors, { checkbox, agree });
+      assert.equal(checked, true);
+    },
+    waitForSelector: async (selector, options) => {
+      assert.equal(selector, dialog);
+      assert.equal(options.state, 'hidden');
+      assert.equal(visible, false);
+    },
+  };
+
+  await confirmMaterialAdAgreement(page, true);
+  visible = true;
+  await assert.rejects(confirmMaterialAdAgreement(page, false), /需确认「素材投广授权协议」/);
+  assert.deepEqual(clicked, []);
+  await confirmMaterialAdAgreement(page, true);
+  assert.deepEqual(clicked, [checkbox, agree]);
+  visible = true;
+  await confirmMaterialAdAgreement(page, true);
+  assert.deepEqual(clicked, [checkbox, agree, agree]);
+});
+
 test('真业务红线（达人同任务已有作品、招募已截止）精准直判不盲跑超时循环，飞书网络超时与权限错误严格区分', async () => {
   // 1) lark-cli 网络 timeout 归为瞬态可重试，403 权限拒绝保持永久错误
   const netErr = Object.assign(new Error('Command failed: lark-cli'), {
@@ -556,4 +598,794 @@ test('真业务红线（达人同任务已有作品、招募已截止）精准�
       expectedPattern,
     );
   }
+});
+
+test('重启后丢失待发布抖音编辑页时，确认星图尚未提交后自动重传并投稿；掉线重定向残留页自动复用清理不占满 8/8 配额', async t => {
+  // 1) 核验掉线重定向标签页（/?redirect_uri=...）可被 openCreatorTask 复用并在 closeTransient 回收
+  const redirectUrl = `https://www.xingtu.cn/?redirect_uri=/sup/creator/submission/detail/${sampleTaskId}`;
+  assert.equal(isLoggedOutXingtuTab(redirectUrl), true);
+  assert.equal(isLoggedOutXingtuTab('https://sso.oceanengine.com/login'), true);
+  assert.equal(isLoggedOutXingtuTab(submissionUrl(sampleTaskId).href), false);
+
+  const taskTitle = '抛光-重启续发测试单';
+  const rawTabs = new Map();
+  let newPageCalls = 0;
+  for (let i = 1; i <= 8; i++) {
+    const label = `p${i}`;
+    let currentUrl = i === 1 ? 'chrome://newtab/' : redirectUrl;
+    rawTabs.set(label, {
+      targetId: `tid-${i}`,
+      label,
+      url: currentUrl,
+      title: i === 1 ? '新标签页' : '巨量星图-抖音营销-达人变现-星图营销服务平台',
+      openedBy: 'agent',
+      pageObj: {
+        targetId: `tid-${i}`,
+        label,
+        goto: async nextUrl => {
+          currentUrl = nextUrl;
+          rawTabs.get(label).url = nextUrl;
+        },
+        url: async () => currentUrl,
+        waitForFunction: async () => true,
+        evaluate: async () => true,
+        close: async () => { rawTabs.delete(label); },
+      },
+    });
+  }
+  const cloggedSpace = {
+    name: '星图达人-抛光-957fc5-1000339999',
+    tabs: async () => [...rawTabs.values()],
+    newPage: async () => {
+      newPageCalls++;
+      throw new Error('Page budget reached (8/8)');
+    },
+    page: label => rawTabs.get(label)?.pageObj,
+  };
+  const managed = orderPages(cloggedSpace);
+  const reusedDetail = await openCreatorTask(managed, sampleTaskId, taskTitle, creator);
+  assert.equal(newPageCalls, 0);
+  assert.equal(reusedDetail.label, 'p2');
+  await managed.closeTransient();
+  // p2..p8 全部作为瞬态详情/重定向页回收，仅剩 p1 chrome://newtab/
+  assert.deepEqual([...rawTabs.keys()], ['p1']);
+
+  // 2) 核验待发布订单在重启丢编辑页后通过 runFromSheet 自动触发 reprepareVideo 重传并完成投稿回写
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-reprepare-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sheetCopy = '重启后自动重传文案 #清洁 #护肤';
+  const rowState = {
+    row: 12,
+    sequence: 11,
+    videoId: '1000339999',
+    name: '重启续发测试单',
+    category: '抛光',
+    publicationMode: '创建星图',
+    specifiedTitle: sheetCopy,
+    aiGenerated: '是',
+    sheetId: originalSheet,
+    taskId: sampleTaskId,
+    orderId: sampleOrderId,
+    status: '',
+  };
+  const workflow = createWorkflow({
+    directory: dir,
+    readRows: () => [{ ...rowState }],
+    markReady: () => { rowState.status = '待发布'; return { ...rowState }; },
+    markSubmitted: () => { rowState.status = '已投稿'; return { ...rowState }; },
+    syncIds: () => ({ ...rowState }),
+    resolveSource: () => ({ path: '/tmp/fake.mp4', bytes: 128 }),
+  });
+  workflow.execute('start', { row: 12, identity: rowState });
+  workflow.execute('record', {
+    row: 12, identity: rowState, stage: 'source-verified',
+    receipt: { videoId: '1000339999', uniqueId: true, redMagicName: '重启续发测试单', apiMedia: { url: 'https://example.com/a.mp4', extension: '.mp4', bytes: 128 }, evidence: 'ok' },
+  });
+  workflow.execute('record', {
+    row: 12, identity: rowState, stage: 'form-ready',
+    receipt: { name: taskTitle, status: 'prepared', states: { budget: '10000', quotedPrices: [true, true] } },
+  });
+  workflow.execute('record', { row: 12, identity: rowState, stage: 'task-published', receipt: { title: taskTitle, taskId: sampleTaskId, status: '已发布' } });
+  workflow.execute('record', { row: 12, identity: rowState, stage: 'assigned', receipt: { taskId: sampleTaskId, creator, status: '已邀约' } });
+  workflow.execute('record', { row: 12, identity: rowState, stage: 'enrolled', receipt: { taskId: sampleTaskId, creator, price: 300, status: '已报名' } });
+  workflow.execute('record', { row: 12, identity: rowState, stage: 'ordered', receipt: { taskId: sampleTaskId, creator, price: 300, deliveryDate: '2026-12-20', status: '已下单' } });
+  workflow.execute('video-title', { row: 12, identity: rowState });
+  workflow.execute('record', {
+    row: 12, identity: rowState, stage: 'video-ready',
+    receipt: { taskId: sampleTaskId, orderId: sampleOrderId, videoId: '1000339999', uploadMode: 'uploaded', page: 'p3', publishEnabled: true, editor: editorStub(sheetCopy, sampleOrderId, taskTitle) },
+  });
+  workflow.execute('writeback', { row: 12, identity: rowState });
+  assert.equal(rowState.status, '待发布');
+
+  // 模拟重启后原 p3 编辑页已消失，星图详情显示尚无作品且仍有「立即投稿」按钮
+  const detailUrl = submissionUrl(sampleTaskId).href;
+  const editorUrl = `https://creator.douyin.com/creator-micro/content/post/video?order_id=${sampleOrderId}&enter_from=publish_page`;
+  let reuploaded = false;
+  let publishedClicked = false;
+  let coverSaved = false;
+  let declarationSet = false;
+  const activeTabs = [{ targetId: 'd1', label: 'p2', url: detailUrl, openedBy: 'agent' }];
+  const fakeDetail = {
+    targetId: 'd1',
+    label: 'p2',
+    url: async () => detailUrl,
+    reload: async () => {},
+    close: async () => {},
+    waitForTimeout: async () => {},
+    waitForFunction: async () => true,
+    evaluate: async fn => {
+      const src = String(fn);
+      if (src.includes('.video-list')) return publishedClicked ? [{ caption: captionFor({ sheetCopy }), status: '平台审核中', time: '2026-12-10 12:35:00', orderIds: [sampleOrderId] }] : [];
+      return true;
+    },
+    snapshot: async () => publishedClicked
+      ? ['root', '  container', `    text "${captionFor({ sheetCopy })}"`, '    text "2026-12-10 12:35:00"', '    text "平台审核中"'].join('\n')
+      : ['root', '  button "立即投稿"'].join('\n'),
+  };
+  const fakeEditor = {
+    targetId: 'e1',
+    label: 'p4',
+    url: async () => publishedClicked ? 'https://creator.douyin.com/creator-micro/content/manage' : editorUrl,
+    close: async () => {},
+    waitForFunction: async () => true,
+    waitForSelector: async () => {},
+    evaluate: async fn => {
+      const src = String(fn);
+      if (src.includes('descriptionSelector')) {
+        return { title: '', description: captionFor({ sheetCopy }), topics: ['#清洁', '#护肤'], duration: 32.5, width: 1080, height: 1920 };
+      }
+      if (src.includes('paidInput')) return true;
+      return 'accepted';
+    },
+    snapshot: async () => [
+      'root',
+      '  text "星图任务"',
+      `  text "任务：${taskTitle}"`,
+      `  text "${creator}"`,
+      '  text "设置封面"',
+      ...(coverSaved ? ['  image', '  text "竖封面3:4"', '  image', '  text "横封面4:3"'] : ['  text "选择封面"', '  text "竖封面3:4"', '  text "选择封面"', '  text "横封面4:3"']),
+      '  text "作品描述"',
+      '  text "自主声明"',
+      `  text "${declarationSet ? '内容由AI生成' : '请选择自主声明'}"`,
+    ].join('\n'),
+    click: async (_sel, opts) => {
+      if (opts?.label === '保存默认双封面') coverSaved = true;
+      if (opts?.label === '保存作品自主声明') declarationSet = true;
+      if (opts?.label === '发布该单抖音作品') publishedClicked = true;
+    },
+  };
+  const fakeSpace = {
+    name: '星图达人-抛光-957fc5-1000339999',
+    tabs: async () => [...activeTabs],
+    page: label => (label === 'p2' ? fakeDetail : label === 'p4' ? fakeEditor : null),
+    handOff: async () => {},
+  };
+
+  let ensuredDownloadCalls = 0;
+
+  const outcome = await runFromSheet(
+    { row: 12, identity: rowState, through: '已投稿', allow: ['posted'] },
+    {
+      workflow,
+      attach: async () => fakeSpace,
+      ensureSourceFile: async () => {
+        ensuredDownloadCalls++;
+        return { videoId: '1000339999', copiedPath: 'S:\\fake.mp4' };
+      },
+      removeSource: () => {},
+      actions: {
+        'video-ready': async ({ record }) => {
+          assert.equal(record.receipts['source-verified']?.path, '/tmp/fake.mp4');
+          reuploaded = true;
+          activeTabs.push({ targetId: 'e1', label: 'p4', url: editorUrl, openedBy: 'agent' });
+          return {
+            receipt: {
+              taskId: sampleTaskId,
+              orderId: sampleOrderId,
+              videoId: '1000339999',
+              uploadMode: 'uploaded',
+              page: 'p4',
+              publishEnabled: true,
+              editor: editorStub(sheetCopy, sampleOrderId, taskTitle),
+            },
+          };
+        },
+        posted: async ({ space, context, commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo }) =>
+          publishCreatorVideo(await space('星图官方号接单'), context, { commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo }),
+      },
+    },
+  );
+
+  assert.equal(ensuredDownloadCalls, 1);
+  assert.equal(reuploaded, true);
+  assert.equal(publishedClicked, true);
+  assert.equal(outcome.status, '已投稿');
+  assert.equal(rowState.status, '已投稿');
+});
+
+test('触发抖音当日投稿上限时立即销毁临时浏览器空间且保留本地暂存原片，次日开新空间自动重传发完再删原片', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-daily-limit-reclaim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sheetCopy = '当日达上限释放空间测试 #清洁 #护肤';
+  const taskTitle = '抛光-当日达上限测试单';
+  const rowState = {
+    row: 15,
+    sequence: 14,
+    videoId: '1000338888',
+    name: '当日达上限测试单',
+    category: '抛光',
+    publicationMode: '创建星图',
+    specifiedTitle: sheetCopy,
+    aiGenerated: '否',
+    sheetId: originalSheet,
+    taskId: sampleTaskId,
+    orderId: sampleOrderId,
+    status: '',
+  };
+  const workflow = createWorkflow({
+    directory: dir,
+    readRows: () => [{ ...rowState }],
+    markReady: () => { rowState.status = '待发布'; return { ...rowState }; },
+    markSubmitted: () => { rowState.status = '已投稿'; return { ...rowState }; },
+    syncIds: () => ({ ...rowState }),
+    resolveSource: () => ({ path: '/tmp/preserved.mp4', bytes: 256 }),
+  });
+  workflow.execute('start', { row: 15, identity: rowState });
+  workflow.execute('record', { row: 15, identity: rowState, stage: 'source-verified', receipt: { videoId: '1000338888', copiedPath: 'S:\\preserved.mp4' } });
+  workflow.execute('record', { row: 15, identity: rowState, stage: 'form-ready', receipt: { name: taskTitle, status: 'prepared', states: { budget: '10000', quotedPrices: [true, true] } } });
+  workflow.execute('record', { row: 15, identity: rowState, stage: 'task-published', receipt: { title: taskTitle, taskId: sampleTaskId, status: '已发布' } });
+  workflow.execute('record', { row: 15, identity: rowState, stage: 'assigned', receipt: { taskId: sampleTaskId, creator, status: '已邀约' } });
+  workflow.execute('record', { row: 15, identity: rowState, stage: 'enrolled', receipt: { taskId: sampleTaskId, creator, price: 300, status: '已报名' } });
+  workflow.execute('record', { row: 15, identity: rowState, stage: 'ordered', receipt: { taskId: sampleTaskId, creator, price: 300, deliveryDate: '2026-12-20', status: '已下单' } });
+  workflow.execute('video-title', { row: 15, identity: rowState });
+  workflow.execute('record', {
+    row: 15, identity: rowState, stage: 'video-ready',
+    receipt: { taskId: sampleTaskId, orderId: sampleOrderId, videoId: '1000338888', uploadMode: 'uploaded', page: 'p3', postingSpace: '星图达人-抛光-957fc5-1000338888', publishEnabled: true, editor: editorStub(sheetCopy, sampleOrderId, taskTitle) },
+  });
+  workflow.execute('writeback', { row: 15, identity: rowState });
+
+  let removedSources = 0;
+  const destroyedSpaces = [];
+  const handedOffSpaces = [];
+  let hitLimit = true;
+  let reuploadCount = 0;
+
+  const makeOpenOrder = () => {
+    const detailUrl = submissionUrl(sampleTaskId).href;
+    const editorUrl = `https://creator.douyin.com/creator-micro/content/post/video?order_id=${sampleOrderId}&enter_from=publish_page`;
+    return async name => {
+      let submittedNow = false;
+      let coverSaved = false;
+      // 首次（当晚）空间内已有 p3 编辑页；次日因前晚 finish() 已销毁，新空间初始无 p3 编辑页
+      const tabs = hitLimit
+        ? [{ targetId: 'd1', label: 'p2', url: detailUrl, openedBy: 'agent' }, { targetId: 'e1', label: 'p3', url: editorUrl, openedBy: 'agent' }]
+        : [{ targetId: 'd2', label: 'p2', url: detailUrl, openedBy: 'agent' }];
+      const detail = {
+        targetId: tabs[0].targetId,
+        label: 'p2',
+        url: async () => detailUrl,
+        reload: async () => {},
+        close: async () => {},
+        waitForTimeout: async () => {},
+        waitForFunction: async () => true,
+        evaluate: async fn => (String(fn).includes('.video-list')
+          ? (submittedNow ? [{ caption: captionFor({ sheetCopy }), status: '平台审核中', time: '2026-12-11 10:01:00', orderIds: [sampleOrderId] }] : [])
+          : true),
+        snapshot: async () => submittedNow
+          ? ['root', '  container', `    text "${captionFor({ sheetCopy })}"`, '    text "2026-12-11 10:01:00"', '    text "平台审核中"'].join('\n')
+          : ['root', '  button "立即投稿"'].join('\n'),
+      };
+      const editor = {
+        targetId: 'e-new',
+        label: 'p3',
+        url: async () => (!hitLimit && submittedNow) ? 'https://creator.douyin.com/creator-micro/content/manage' : editorUrl,
+        close: async () => {},
+        waitForFunction: async () => true,
+        waitForSelector: async () => {},
+        evaluate: async fn => {
+          const src = String(fn);
+          if (src.includes('descriptionSelector')) {
+            return { title: '', description: captionFor({ sheetCopy }), topics: ['#清洁', '#护肤'], duration: 32.5, width: 1080, height: 1920 };
+          }
+          if (src.includes('paidInput')) return true;
+          return hitLimit ? 'daily-limit' : 'accepted';
+        },
+        snapshot: async () => [
+          'root',
+          '  text "星图任务"',
+          `  text "任务：${taskTitle}"`,
+          `  text "${creator}"`,
+          '  text "设置封面"',
+          ...(coverSaved ? ['  image', '  text "竖封面3:4"', '  image', '  text "横封面4:3"'] : ['  text "选择封面"', '  text "竖封面3:4"', '  text "选择封面"', '  text "横封面4:3"']),
+          '  text "作品描述"',
+          '  text "自主声明"',
+          '  text "请选择自主声明"',
+        ].join('\n'),
+        click: async (_sel, opts) => {
+          if (opts?.label === '保存默认双封面') coverSaved = true;
+          if (opts?.label === '发布该单抖音作品' && !hitLimit) submittedNow = true;
+        },
+      };
+      return {
+        name,
+        tabs: async () => [...tabs],
+        page: label => (label === 'p2' ? detail : label === 'p3' ? editor : null),
+        finish: async () => { destroyedSpaces.push(name); },
+        handOff: async () => { handedOffSpaces.push(name); },
+        _addReuploadedTab: () => { tabs.push({ targetId: 'e-new', label: 'p3', url: editorUrl, openedBy: 'agent' }); },
+      };
+    };
+  };
+
+  const openOrder = makeOpenOrder();
+  let lastOpenedSpace;
+  const trackingOpenOrder = async (...args) => {
+    lastOpenedSpace = await openOrder(...args);
+    return lastOpenedSpace;
+  };
+  const customActions = {
+    'video-ready': async () => {
+      reuploadCount++;
+      lastOpenedSpace._addReuploadedTab();
+      return {
+        receipt: {
+          taskId: sampleTaskId,
+          orderId: sampleOrderId,
+          videoId: '1000338888',
+          uploadMode: 'uploaded',
+          page: 'p3',
+          publishEnabled: true,
+          editor: editorStub(sheetCopy, sampleOrderId, taskTitle),
+        },
+      };
+    },
+    posted: async ({ openCreatorForPost, context, commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo }) =>
+      publishCreatorVideo(await openCreatorForPost(context), context, { commit, beforeCommit, clearPendingPublish, saveEditor, reprepareVideo }),
+  };
+
+  // 第 1 晚：触发抖音日投稿上限 -> 立即销毁临时空间释放内存，不删本地暂存原片
+  const night = await runFromSheet(
+    { row: 15, identity: rowState, through: '已投稿', allow: ['posted'] },
+    { workflow, openOrder: trackingOpenOrder, removeSource: () => { removedSources++; }, actions: customActions },
+  );
+  assert.equal(night.dailyLimitReached, true);
+  assert.deepEqual(destroyedSpaces, ['星图达人-抛光-957fc5-1000338888']);
+  assert.deepEqual(handedOffSpaces, []);
+  assert.equal(removedSources, 0);
+
+  const deferred = await runFromSheet(
+    { row: 15, identity: rowState, through: '已投稿', allow: ['posted'],
+      creatorLimitReached: account => Boolean(account.creatorId) },
+    { workflow, openOrder: trackingOpenOrder, actions: {
+      ...customActions, posted: () => assert.fail('已知达人限额时不应再次打开投稿'),
+    } },
+  );
+  assert.equal(deferred.dailyLimitReached, true);
+  assert.equal(deferred.orderId, sampleOrderId);
+  assert.equal(deferred.pending, null);
+
+  // 次日 10:00：重开干净空间 -> 自动用保留原片重传并发布 -> 成功后删除原片并再次销毁空间
+  hitLimit = false;
+  const morning = await runFromSheet(
+    { row: 15, identity: rowState, through: '已投稿', allow: ['posted'] },
+    { workflow, openOrder: trackingOpenOrder, removeSource: () => { removedSources++; }, actions: customActions },
+  );
+  assert.equal(morning.status, '已投稿');
+  assert.equal(reuploadCount, 1);
+  assert.equal(removedSources, 1);
+  assert.equal(destroyedSpaces.length, 2);
+});
+
+test('达人侧星图或抖音登录失效时秒级直判明确原因、不盲跑超时且立即上报提醒，重登后免取消勾选自动续办', async t => {
+  const redirectUrl = `https://www.xingtu.cn/?redirect_uri=/sup/creator/submission/detail/${sampleTaskId}`;
+
+  // 1) readCreatorTask 与 applyAsCreator 在跳回未登录首页时立即抛 XINGTU_CREATOR_LOGIN_REQUIRED，不盲等 15s/30s
+  let waitedFn = false;
+  await assert.rejects(
+    readCreatorTask({
+      url: async () => redirectUrl,
+      waitForFunction: async () => { waitedFn = true; },
+    }, sampleTaskId, '抛光-掉线测试', creator),
+    err => err.code === 'XINGTU_CREATOR_LOGIN_REQUIRED' && /巨量星图登录已失效/.test(err.message),
+  );
+  assert.equal(waitedFn, false);
+
+  await assert.rejects(
+    applyAsCreator({ taskId: sampleTaskId, category: '抛光', creator, submit: true }, {
+      tabs: async () => [{ label: 'p1', url: redirectUrl, openedBy: 'agent' }],
+      page: () => ({ label: 'p1', goto: async () => {}, url: async () => redirectUrl }),
+    }),
+    err => err.code === 'XINGTU_CREATOR_LOGIN_REQUIRED' && /巨量星图登录已失效/.test(err.message),
+  );
+
+  // 2) openUpload 弹窗落在抖音未登录页时立即识别抖音创作者中心掉登录
+  const detailPage = {
+    label: 'p1',
+    url: async () => submissionUrl(sampleTaskId).href,
+    snapshot: async () => 'root\n  button "立即投稿"',
+    waitForSelector: async () => {},
+    waitForEvent: () => new Promise(() => {}),
+    click: async () => ({ popups: [{ label: 'p2' }] }),
+    evaluate: async () => false,
+  };
+  const douyinLoginPopup = {
+    label: 'p2',
+    url: async () => 'https://creator.douyin.com/',
+    evaluate: async () => true,
+  };
+  await assert.rejects(
+    openUpload({ page: label => (label === 'p1' ? detailPage : douyinLoginPopup) }, detailPage, sampleTaskId, '抛光-掉线测试', creator),
+    err => err.code === 'XINGTU_CREATOR_LOGIN_REQUIRED' && /抖音创作者中心登录已失效/.test(err.message),
+  );
+
+  // 3) sheet-trigger 收到达人掉登录时：飞书直写明确原因、不发自动 resume 避免空刷、首轮即上报提醒，重登后 5 分钟冷却自动续完
+  const rulesText = JSON.parse(await import('node:fs').then(fs => fs.readFileSync(new URL('./sheet-trigger.rules.json', import.meta.url), 'utf8')));
+  const reviewPrompt = rulesText.rules.find(r => r.to === 'xingtu-sheet-review')?.prompt ?? '';
+  assert.match(reviewPrompt, /跨子表以「已有星图」共用同一个星图任务 ID[\s\S]*绝非任务归属冲突/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-creator-relogin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let clock = Date.parse('2026-12-10T04:10:00Z');
+  let loggedIn = false;
+  const row = {
+    row: 20,
+    sequence: 19,
+    videoId: '1000337777',
+    name: '达人掉线自愈单',
+    category: '抛光',
+    publicationMode: '已有星图',
+    taskId: sampleTaskId,
+    orderId: sampleOrderId,
+    aiGenerated: '否',
+    sheetId: originalSheet,
+    checked: true,
+    status: '待发布',
+    result: '',
+  };
+  const trigger = createSheetTrigger({
+    path: join(dir, 'sheet-trigger.json'),
+    now: () => clock,
+    wait: async () => {},
+    readRows: () => [{ ...row }],
+    authorized: () => true,
+    write: (_r, val) => { row.result = val; },
+    workflow: {
+      execute: () => ({ next: 'publish-begin', pending: null, receipts: { 'video-ready': { orderId: sampleOrderId } } }),
+    },
+    run: async () => {
+      if (!loggedIn) {
+        throw Object.assign(
+          new Error(`已暂停｜星图达人账号「${creator}」巨量星图登录已失效，请在 Ego Lite 对应达人空间重新登录`),
+          { code: 'XINGTU_CREATOR_LOGIN_REQUIRED' },
+        );
+      }
+      row.status = '已投稿';
+      return { status: '已投稿' };
+    },
+  });
+
+  const [ev1] = trigger.watch();
+  const res1 = await trigger.processRequest(ev1.id);
+  assert.match(row.result, /^已暂停｜星图达人账号.*巨量星图登录已失效/);
+  const review1 = res1.review;
+  assert.ok(review1);
+  assert.equal(shouldEscalateReviewToCodex(review1), true);
+  assert.equal(JSON.parse(review1.detail).recovery, undefined);
+
+  // 用户在浏览器完成登录后，无需取消重勾，5 分钟冷却到期自动恢复投稿
+  loggedIn = true;
+  clock += 5 * 60_000;
+  const [ev2] = trigger.watch();
+  assert.ok(ev2);
+  await trigger.processRequest(ev2.id);
+  assert.equal(row.status, '已投稿');
+  assert.equal(row.result, R.submitted);
+});
+
+test('星图客户账户余额不足时：建单前与 #settle-block 提交均精准识别、自动销毁临时客户空间、精确回写「已暂停｜星图客户账户余额不足」，支持改走已有星图或充值后恢复', async t => {
+  const { customerSpace } = await import('./browser.mjs');
+  const {
+    INSUFFICIENT_CUSTOMER_BALANCE_CODE,
+    prepareCustomerTask,
+    publishCustomerTask,
+    readCustomerAvailableBalance,
+  } = await import('./customer-actions.mjs');
+
+  // 1) readCustomerAvailableBalance 解析 /gw/api/demander/info 的 1/10000 元精度余额
+  const balancePage = {
+    url: async () => 'https://www.xingtu.cn/ad/creator/user/task/management',
+    evaluate: async fn => {
+      assert.match(String(fn), /\/gw\/api\/demander\/info/);
+      return {
+        base_resp: { status_code: 0, status_message: 'Success' },
+        valid_cash_abs: 19984000,
+        valid_grant_abs: 0,
+        valid_credit_abs: 0,
+      };
+    },
+  };
+  assert.equal(await readCustomerAvailableBalance(balancePage), 1998.4);
+
+  // 2) prepareCustomerTask 查重未命中且余额 < ¥10,500 时，在填表前快速拦截并关闭预留标签页
+  let closedCount = 0;
+  let formOpened = false;
+  const mockLookupPage = {
+    label: 'p1',
+    targetId: 'p1',
+    url: async () => 'https://www.xingtu.cn/ad/creator/user/task/management',
+    goto: async url => {
+      if (url.includes('recruit-form')) formOpened = true;
+    },
+    waitForSelector: async () => {},
+    waitForFunction: async () => true,
+    fill: async () => {},
+    press: async () => {},
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (src.includes('/gw/api/demander/info')) {
+        return {
+          base_resp: { status_code: 0 },
+          valid_cash_abs: 19984000,
+          valid_grant_abs: 0,
+          valid_credit_abs: 0,
+        };
+      }
+      if (src.includes('readSearchResults') || arg === '软膜-余额不足前置拦截测试') return { ids: [] };
+      if (src.includes('权限不足，请切换身份')) return false;
+      return true;
+    },
+    close: async () => { closedCount++; },
+  };
+  const prepTask = {
+    peekTabs: async () => [],
+    tabs: async () => [],
+    reserveFormPages: async () => ({ lookup: mockLookupPage, form: mockLookupPage }),
+    page: () => mockLookupPage,
+  };
+  await assert.rejects(
+    prepareCustomerTask(prepTask, {
+      row: 166,
+      taskTitle: '软膜-余额不足前置拦截测试',
+      identity: { category: '软膜', taskId: null },
+    }, { discardFailedForm: true, reuseLookup: true }),
+    err => err.code === INSUFFICIENT_CUSTOMER_BALANCE_CODE && /星图客户账户余额不足.*1,998\.40.*10,500\.00/.test(err.message),
+  );
+  assert.equal(formOpened, false);
+  assert.equal(closedCount, 1);
+
+  // 3) publishCustomerTask 在并发提交落到 #settle-block 且可用余额已不足时，同样准确转译为余额不足错误
+  let publishPhase = 'before-click';
+  let formUrl = 'https://www.xingtu.cn/ad/creator/publish-reconstruct/recruit-form?order_key=settle123';
+  const settleFormPage = {
+    label: 'p23',
+    targetId: 't23',
+    url: async () => formUrl,
+    goto: async () => {},
+    waitForSelector: async () => {},
+    waitForFunction: async () => true,
+    fill: async () => {},
+    press: async () => {},
+    click: async () => {
+      publishPhase = 'after-click';
+      formUrl = `${formUrl}#settle-block`;
+    },
+    waitForURL: async () => {
+      throw new Error(`page.waitForURL timed out after 15000ms; last URL was "${formUrl}"`);
+    },
+    snapshot: async () => 'text "费用明细"\n  button [ref=88]\n    text "发布任务"\n',
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (src.includes('/gw/api/demander/info')) {
+        return {
+          base_resp: { status_code: 0 },
+          valid_cash_abs: publishPhase === 'before-click' ? 110000000 : 5000000,
+          valid_grant_abs: 0,
+          valid_credit_abs: 0,
+        };
+      }
+      if (src.includes('开始日期')) return ['2026-12-10', '2026-12-16'];
+      if (src.includes('readSearchResults') || (arg && typeof arg === 'object' && 'query' in arg)) {
+        return { ids: [] };
+      }
+      if (src.includes('权限不足，请切换身份')) return false;
+      if (src.includes('已添加') || src.includes('巨量千川账户ID')) {
+        return {
+          count: 8,
+          ids: [
+            '1771908417273869', '1840316908971072', '1825001157254211', '1771908347695112',
+            '1771908448774280', '1782147151966218', '1840316938748992', '1819411137948739',
+          ],
+          multilineValue: '',
+        };
+      }
+      if (src.includes('button.next-step')) return 1;
+      if (typeof arg === 'string' && arg.includes('.xt-message')) return [];
+      return true;
+    },
+    close: async () => {},
+  };
+  const publishTask = {
+    peekTabs: async () => [{
+      label: 'p23',
+      targetId: 't23',
+      openedBy: 'agent',
+      url: formUrl,
+    }],
+    tabs: async () => [{
+      label: 'p23',
+      targetId: 't23',
+      openedBy: 'agent',
+      url: formUrl,
+    }],
+    newPage: async () => ({
+      ...settleFormPage,
+      label: 'p24',
+      url: async () => 'https://www.xingtu.cn/ad/creator/user/task/management',
+    }),
+    page: () => settleFormPage,
+  };
+  await assert.rejects(
+    publishCustomerTask(publishTask, {
+      row: 166,
+      taskTitle: '软膜-并发落入费用明细测试',
+      identity: { category: '软膜', taskId: null },
+      pending: null,
+      receipts: {
+        'form-ready': {
+          page: 'p23',
+          orderKey: 'settle123',
+          states: { dates: ['2026-12-10', '2026-12-16'] },
+        },
+      },
+    }, { commit: true, beforeCommit: async () => {} }),
+    err => err.code === INSUFFICIENT_CUSTOMER_BALANCE_CODE && /星图客户账户余额不足.*500\.00.*10,500\.00/.test(err.message),
+  );
+
+  // 4) runFromSheet 遇到余额不足时立即 finish() 销毁客户临时空间，不残留挂起草稿窗
+  const runDir = mkdtempSync(join(tmpdir(), 'xingtu-balance-space-'));
+  t.after(() => rmSync(runDir, { recursive: true, force: true }));
+  const targetRow = {
+    row: 166,
+    sequence: 165,
+    category: '软膜',
+    sheetId: '2VfYKk',
+    videoId: '1000111122',
+    name: '11.11-【测试组】-填表人甲-测试成片',
+    publicationMode: '创建星图',
+    taskId: null,
+    orderId: null,
+    aiGenerated: '是',
+    checked: true,
+    status: '',
+    result: '',
+  };
+  const wf = createWorkflow({
+    directory: runDir,
+    sheetId: '2VfYKk',
+    readRows: () => [{ ...targetRow }],
+    writeIds: () => {},
+    writeStatus: (_r, val) => { targetRow.status = val; },
+  });
+  let finishedCustomerSpaces = 0;
+  let handedOffCustomerSpaces = 0;
+  const fakeCustomerTask = {
+    name: '星图客户-软膜-2VfYKk-1000111122',
+    ownership: 'agent',
+    tabs: async () => [{ label: 'p1', url: 'https://www.xingtu.cn/ad/creator/publish-reconstruct/recruit-form#settle-block', openedBy: 'agent' }],
+    finish: async () => { finishedCustomerSpaces++; },
+    handOff: async () => { handedOffCustomerSpaces++; },
+  };
+  await assert.rejects(
+    runFromSheet(
+      {
+        row: 166,
+        sheetId: '2VfYKk',
+        identity: { ...targetRow },
+        through: '已投稿',
+        allow: ['task-published', 'assigned', 'enrolled', 'ordered', 'video-ready', 'posted'],
+      },
+      {
+        workflow: wf,
+        attach: async () => fakeCustomerTask,
+        openOrder: async () => fakeCustomerTask,
+        actions: {
+          inspect: async () => null,
+          'source-verified': async () => ({
+            receipt: {
+              videoId: '1000111122',
+              uniqueId: true,
+              redMagicName: targetRow.name,
+              apiMedia: { url: 'https://example.com/a.mp4', extension: '.mp4', bytes: 128 },
+              evidence: 'ok',
+            },
+          }),
+          'form-ready': async ({ space }) => {
+            await space(customerSpace);
+            throw Object.assign(new Error('星图客户账户余额不足（可用 ¥1,998.40，建单需 ¥10,500.00）'), {
+              code: INSUFFICIENT_CUSTOMER_BALANCE_CODE,
+            });
+          },
+        },
+      },
+    ),
+    err => err.code === INSUFFICIENT_CUSTOMER_BALANCE_CODE,
+  );
+  assert.equal(finishedCustomerSpaces, 1);
+  assert.equal(handedOffCustomerSpaces, 0);
+
+  // 5) sheet-trigger 精确回写「已暂停｜星图客户账户余额不足」、单轮硬停不空转不拉起 Codex；改成已有星图填入任务ID后自动解封办结
+  let triggerRuns = 0;
+  let clock = Date.parse('2026-12-10T05:40:00Z');
+  const trigger = createSheetTrigger({
+    path: join(runDir, 'sheet-trigger.json'),
+    now: () => clock,
+    wait: async () => {},
+    readRows: () => [{ ...targetRow }],
+    authorized: () => true,
+    write: (_r, val) => { targetRow.result = val; },
+    workflow: wf,
+    run: async ({ row, identity }) => {
+      triggerRuns++;
+      const started = wf.execute('start', { row, identity });
+      if (started.identity.publicationMode === '创建星图') {
+        throw Object.assign(new Error('星图客户账户余额不足（可用 ¥1,998.40，建单需 ¥10,500.00）'), {
+          code: INSUFFICIENT_CUSTOMER_BALANCE_CODE,
+        });
+      }
+      targetRow.status = '已投稿';
+      return { status: '已投稿', platformStatus: '平台审核中' };
+    },
+  });
+
+  const [ev1] = trigger.watch();
+  const paused = await trigger.processRequest(ev1.id);
+  assert.equal(triggerRuns, 1);
+  assert.equal(targetRow.result, '已暂停｜星图客户账户余额不足');
+  assert.equal(targetRow.result, R.insufficientBalance);
+  assert.equal(paused.review, undefined);
+  // 即使时间推进 30 分钟也不会无意义自动轮询闪烁飞书
+  clock += 30 * 60_000;
+  assert.deepEqual(trigger.watch(), []);
+
+  // 用户在飞书将该行改为「已有星图」并填入可复用星图任务 ID，免取消重勾直接解封并替换未提交的建单回执
+  targetRow.publicationMode = '已有星图';
+  targetRow.taskId = sampleTaskId;
+  const [ev2] = trigger.watch();
+  assert.ok(ev2);
+  await trigger.processRequest(ev2.id);
+  assert.equal(triggerRuns, 2);
+  assert.equal(targetRow.status, '已投稿');
+  assert.equal(targetRow.result, R.submitted);
+});
+
+test('已持有同单投稿回执却遇到 JSON 解析中断，自动重试只回写且禁止再次发布', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xingtu-writeback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const row = { row: 28, sequence: 27, category: '软膜', sheetId: '2VfYKk', name: '回写中断',
+    videoId: 1000666001, taskId: sampleTaskId, orderId: sampleOrderId,
+    publicationMode: '已有星图', aiGenerated: '是', checked: true, status: '待发布' };
+  let clock = 50_000;
+  const calls = [];
+  const trigger = createSheetTrigger({
+    path: join(dir, 'queue.json'), now: () => clock, wait: async () => {},
+    readRows: () => [{ ...row }], authorized: () => true, write: (_, value) => { row.result = value; },
+    workflow: { execute: () => ({ next: 'publish-writeback', receipt: {
+      taskId: sampleTaskId, orderId: sampleOrderId, videoId: String(row.videoId), platformStatus: '平台审核中' } }) },
+    run: async ({ allow, onStage }) => {
+      calls.push(allow);
+      onStage('publish-writeback');
+      if (calls.length === 1) throw new SyntaxError("Expected ',' or ']' after array element in JSON at position 153420");
+      row.status = '已投稿';
+      return { status: '已投稿', platformStatus: '平台审核中' };
+    },
+  });
+  const [first] = trigger.watch();
+  await trigger.processRequest(first.id);
+  assert.deepEqual(trigger.watch(), []);
+  clock += 60_000;
+  const [retry] = trigger.watch();
+  assert.ok(retry);
+  await trigger.processRequest(retry.id);
+  assert.deepEqual(calls[1], []);
+  assert.equal(row.result, R.submitted);
 });

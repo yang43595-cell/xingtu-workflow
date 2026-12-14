@@ -1,6 +1,7 @@
 import { accountFor, customerAccount, pricingFor, qianchuanAccountsFor } from './category.mjs';
 import { button, check, customerDetailPath, draftFingerprint, ensureCustomerSession, exactText, hasPath, managedPage,
-  openCreatorTask, openDetail, readCustomerTask, recoverTabs, snapshot, taskListPath, visible, xingtuOrigin } from './browser.mjs';
+  openCreatorTask, openDetail, openOrderSpace, readCustomerTask, recoverTabs, snapshot, taskListPath, visible, xingtuOrigin } from './browser.mjs';
+import { activeBrandId } from './config/brand.mjs';
 import { fillQianchuanAccounts, prepareTaskForm, verifyQianchuanAccounts } from './task-form.mjs';
 
 const listSearch = 'input[placeholder="请输入任务ID/名称"]';
@@ -8,6 +9,102 @@ const publishSuccessPath = '/ad/creator/publish-reconstruct/success';
 const budgetSelector = 'input[placeholder="请输入本次预算金额，仅支持输入整数"]';
 const orderFilter = '只看未下单的达人';
 const creatorSearch = 'input[placeholder="点击输入星图ID"]';
+const platformNoticeSelector = '[role="alert"], [role="dialog"], .xt-message, .xt-notification, .xt-modal, .el-message, .el-notification, .el-message-box, .el-form-item__error, .ant-form-item-explain-error, [class*="toast"]';
+const insufficientBalanceNotice = /(?:账户|可用)?余额不足|可用金额不足|预算不足.*充值|请先充值|去充值/;
+const userControlNotice = /permission prompt|control(?: of this task space)? is with the user|under user control/i;
+const formatMoney = num => num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export const INSUFFICIENT_CUSTOMER_BALANCE_CODE = 'XINGTU_CUSTOMER_INSUFFICIENT_BALANCE';
+
+export function insufficientCustomerBalanceError(detail = '', requiredBalance) {
+  const clean = String(detail ?? '').trim();
+  const suffix = clean ? `（${clean}）` : '';
+  return Object.assign(new Error(`星图客户账户余额不足${suffix}`), {
+    code: INSUFFICIENT_CUSTOMER_BALANCE_CODE,
+    ...(Number.isFinite(requiredBalance) && requiredBalance > 0 ? { requiredBalance } : {}),
+  });
+}
+
+export function isInsufficientCustomerBalanceError(error) {
+  for (let current = error; current; current = current.cause) {
+    if (current?.code === INSUFFICIENT_CUSTOMER_BALANCE_CODE || /星图客户账户余额不足/.test(current?.message ?? '')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function taskCreationBalance(entry) {
+  const { budget } = pricingFor(entry);
+  return budget + Math.round(budget * 0.05);
+}
+
+export function readOrderPayable(contents) {
+  const lines = contents.split('\n');
+  const start = lines.findIndex(line => /^\s*dialog "下单"(?:\s|$)/.test(line));
+  if (start < 0) return null;
+  const indent = lines[start].match(/^\s*/)[0].length;
+  const items = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() && line.match(/^\s*/)[0].length <= indent) break;
+    items.push(line);
+  }
+  const dialog = items.join('\n');
+  const amounts = [...dialog.matchAll(/text "(?:本次应付|本次需支付|应付总额|应付金额|支付总额|实付金额|订单总额|合计)(?:\s*[：:]?\s*[¥￥]?\s*([\d,]+(?:\.\d{1,2})?)"|\s*[：:]?"\s+(?:text "[¥￥]"\s+)?text "[¥￥]?\s*([\d,]+(?:\.\d{1,2})?)")/g)]
+    .map(match => Number((match[1] ?? match[2]).replaceAll(',', '')));
+  const unique = [...new Set(amounts)];
+  return unique.length === 1 && unique[0] > 0 ? unique[0] : null;
+}
+
+export async function readCustomerAvailableBalance(page) {
+  if (!page || typeof page.evaluate !== 'function') return null;
+  try {
+    const currentUrl = typeof page.url === 'function' ? await page.url() : '';
+    if (!currentUrl || URL.parse(currentUrl)?.origin !== xingtuOrigin) return null;
+    const info = await page.evaluate(async () => {
+      if (typeof window === 'undefined' || typeof fetch !== 'function') return null;
+      const response = await fetch('/gw/api/demander/info', { credentials: 'include' });
+      if (!response?.ok) return null;
+      return response.json();
+    });
+    if (!info || typeof info !== 'object' || info.base_resp?.status_code !== 0) return null;
+    const cash = Number(info.valid_cash_abs);
+    if (info.valid_cash_abs == null || info.valid_cash_abs === '' || !Number.isFinite(cash)) return null;
+    const grant = Number.isFinite(Number(info.valid_grant_abs)) ? Number(info.valid_grant_abs) : 0;
+    const credit = Number.isFinite(Number(info.valid_credit_abs)) && Number(info.valid_credit_abs) > 0
+      ? Number(info.valid_credit_abs)
+      : 0;
+    return (cash + grant + credit) / 10000;
+  } catch (error) {
+    if (userControlNotice.test(error.message)) throw error;
+    return null;
+  }
+}
+
+export async function probeCustomerAvailableBalance() {
+  const name = `星图客户-余额检查-${activeBrandId}`;
+  const previous = (await listTaskSpaces()).find(space => space.name === name);
+  if (previous && previous.ownership !== 'agent') return null;
+  const task = await openOrderSpace(name, customerAccount.space);
+  let userControl = false;
+  try {
+    const page = (await task.pages())[0] ?? await task.newPage();
+    await page.goto(xingtuOrigin + '/', { timeout: 12000 });
+    await page.waitForFunction(({ companyName, accountId }) => {
+      const text = document.body?.innerText ?? '';
+      return text.includes(companyName) && new RegExp(`(?:^|\\b)ID\\s*[：:]?\\s*${accountId}(?!\\d)`, 'im').test(text);
+    }, customerAccount, { timeout: 8000 });
+    await page.goto(xingtuOrigin + '/ad', { timeout: 12000 });
+    const location = URL.parse(await page.url());
+    if (location?.origin !== xingtuOrigin || !/^\/ad(?:\/|$)/.test(location.pathname)) return null;
+    return await readCustomerAvailableBalance(page);
+  } catch (error) {
+    userControl = userControlNotice.test(error.message);
+    throw error;
+  } finally {
+    if (!userControl) await task.finish({ keep: [] });
+  }
+}
 
 function searchQueryForTitle(title) {
   const chars = [...String(title ?? '')];
@@ -160,6 +257,12 @@ export async function prepareCustomerTask(task, record, { discardFailedForm = fa
       const pricing = pricingFor(record.identity);
       return { status: 'existing-task', name: existing.title, taskId: existing.taskId, budget: pricing.budget, minimum: pricing.price, maximum: pricing.maxPrice };
     }
+    const pricing = pricingFor(record.identity);
+    const requiredTotal = taskCreationBalance(record.identity);
+    const availableBalance = await readCustomerAvailableBalance(lookupPage ?? formPage);
+    if (availableBalance !== null && availableBalance + 1e-6 < requiredTotal) {
+      throw insufficientCustomerBalanceError(`可用 ¥${formatMoney(availableBalance)}，建单需 ¥${formatMoney(requiredTotal)}`, requiredTotal);
+    }
     const form = await prepareTaskForm(task, { name: record.taskTitle, category: record.identity.category,
       registrationRow: record.row, discardFailedForm, formPage,
       alreadyOnTaskList: Boolean(!knownTask && lookupPage && lookupPage === formPage) });
@@ -251,7 +354,6 @@ export async function publishCustomerTask(task, record, { commit, beforeCommit, 
   const pricing = pricingFor(record.identity);
   const serviceFee = Math.round(pricing.budget * 0.05);
   const totalAmount = pricing.budget + serviceFee;
-  const formatMoney = num => num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const valid = await page.evaluate(({ title, budgetSelector, budgetStr, prices, companyName, accountId, budgetMoney, feeMoney, totalMoney }) => {
     const text = document.body.innerText;
     const inputs = [...document.querySelectorAll('input')];
@@ -286,6 +388,10 @@ export async function publishCustomerTask(task, record, { commit, beforeCommit, 
   check(controls.length === 1, '未在已核对的表单中找到唯一的发布任务按钮');
   if (!commit) return { status: '待确认', stage: 'task-published', title, total: totalAmount };
   await verifyQianchuanAccounts(page, expectedQianchuan);
+  const availableBeforePublish = await readCustomerAvailableBalance(page);
+  if (availableBeforePublish !== null && availableBeforePublish + 1e-6 < totalAmount) {
+    throw insufficientCustomerBalanceError(`可用 ¥${formatMoney(availableBeforePublish)}，发布需 ¥${formatMoney(totalAmount)}`, totalAmount);
+  }
   const publishControls = await page.evaluate(() => [...document.querySelectorAll('button.next-step')]
     .filter(control => control.getClientRects().length && control.innerText.trim() === '发布任务' && !control.disabled).length);
   await beforeCommit();
@@ -293,9 +399,9 @@ export async function publishCustomerTask(task, record, { commit, beforeCommit, 
   let checking = true;
   const noticeCheck = (async () => {
     while (checking) {
-      const visibleNotices = await page.evaluate(() => [...document.querySelectorAll('[role="alert"], [role="dialog"], .el-message, .el-form-item__error, .ant-form-item-explain-error, [class*="toast"]')]
+      const visibleNotices = await page.evaluate(selector => [...document.querySelectorAll(selector)]
         .filter(node => node.getClientRects().length && node.innerText?.trim())
-        .map(node => node.innerText.trim()));
+        .map(node => node.innerText.trim()), platformNoticeSelector);
       for (const notice of visibleNotices) notices.add(notice);
       if (checking) await new Promise(resolve => setTimeout(resolve, 250));
     }
@@ -305,7 +411,18 @@ export async function publishCustomerTask(task, record, { commit, beforeCommit, 
       { label: '发布已核对的星图任务' });
     await page.waitForURL('**/publish-reconstruct/success**', { timeout: visible.timeout });
   } catch (error) {
-    if (notices.size) throw new Error(`发布结果待核对，页面提示：${[...notices].join('、').slice(0, 250)}`, { cause: error });
+    const noticeText = [...notices].join('、');
+    if (insufficientBalanceNotice.test(noticeText)) {
+      throw insufficientCustomerBalanceError(noticeText.slice(0, 120), totalAmount);
+    }
+    const currentUrl = typeof page.url === 'function' ? await page.url().catch(() => '') : '';
+    if (currentUrl.includes('#settle-block') || /waitForURL timed out/.test(error?.message ?? '')) {
+      const availableAfter = await readCustomerAvailableBalance(page);
+      if (availableAfter !== null && availableAfter + 1e-6 < totalAmount) {
+        throw insufficientCustomerBalanceError(`可用 ¥${formatMoney(availableAfter)}，发布需 ¥${formatMoney(totalAmount)}`, totalAmount);
+      }
+    }
+    if (notices.size) throw new Error(`发布结果待核对，页面提示：${noticeText.slice(0, 250)}`, { cause: error });
     throw error;
   } finally {
     checking = false;
@@ -437,24 +554,56 @@ export async function orderFromCustomer(task, record, { commit, beforeCommit, cl
   check(row.canOrder, `打开下单弹窗前未核实目标达人和 ${expectedPrice} 元报价`);
   await page.click(`[data-xingtu-order-target="${creatorId}"]`, { label: '打开目标达人下单' });
   await page.waitForSelector(button('立即下单'), visible);
-  deliveryDate = (await snapshot(page)).match(/dialog "下单"[\s\S]*?text "交付截止日期"[\s\S]*?textbox [^\n]+\n\s*text "(\d{4}-\d{2}-\d{2})"/)?.[1];
+  const orderDialog = await snapshot(page);
+  deliveryDate = orderDialog.match(/dialog "下单"[\s\S]*?text "交付截止日期"[\s\S]*?textbox [^\n]+\n\s*text "(\d{4}-\d{2}-\d{2})"/)?.[1];
   check(deliveryDate, '下单弹窗的交付截止日待核对');
   if (!commit) return { status: '待确认', stage: 'ordered', taskId, creator: creatorName, price: expectedPrice, deliveryDate };
+  const requiredBalance = readOrderPayable(orderDialog);
   await withWrite(async () => {
     check(hasPath(await page.url(), xingtuOrigin, customerDetailPath + taskId), '下单提交前页面已离开本单');
+    if (requiredBalance !== null) {
+      const balance = await readCustomerAvailableBalance(page);
+      if (balance !== null && balance + 1e-6 < requiredBalance) {
+        throw insufficientCustomerBalanceError(`可用 ¥${formatMoney(balance)}，下单需 ¥${formatMoney(requiredBalance)}`, requiredBalance);
+      }
+    }
     await beforeCommit({ deliveryDate });
-    await page.click(button('立即下单'), { label: '提交目标达人订单' });
-    const confirmTarget = { ...target, requireOrdered: true };
+    const notices = new Set();
+    let checking = true;
+    const noticeCheck = (async () => {
+      while (checking) {
+        const visibleNotices = await page.evaluate(selector => [...document.querySelectorAll(selector)]
+          .filter(node => node.getClientRects().length && node.innerText?.trim())
+          .map(node => node.innerText.trim()), platformNoticeSelector);
+        for (const notice of visibleNotices) notices.add(notice);
+        if (checking) await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    })().catch(() => {});
     let final;
     try {
-      await page.waitForFunction(orderRow, confirmTarget, { timeout: visible.timeout });
-      await readCustomerTask(page, record.taskTitle, taskId);
-      final = await page.evaluate(orderRow, confirmTarget);
-    } catch {
-      // The submission was already attempted. Refresh only to read its result.
-      await page.reload();
-      await readCustomerTask(page, record.taskTitle, taskId);
-      final = await findOrderRow(page, target);
+      await page.click(button('立即下单'), { label: '提交目标达人订单' });
+      const confirmTarget = { ...target, requireOrdered: true };
+      try {
+        await page.waitForFunction(orderRow, confirmTarget, { timeout: visible.timeout });
+        await readCustomerTask(page, record.taskTitle, taskId);
+        final = await page.evaluate(orderRow, confirmTarget);
+      } catch {
+        const noticeText = [...notices].join('、');
+        if (insufficientBalanceNotice.test(noticeText)) {
+          throw insufficientCustomerBalanceError(noticeText.slice(0, 120), requiredBalance);
+        }
+        // The submission was already attempted. Refresh only to read its result.
+        await page.reload();
+        await readCustomerTask(page, record.taskTitle, taskId);
+        final = await findOrderRow(page, target);
+      }
+    } finally {
+      checking = false;
+      await noticeCheck;
+    }
+    const noticeText = [...notices].join('、');
+    if (!final?.ordered && insufficientBalanceNotice.test(noticeText)) {
+      throw insufficientCustomerBalanceError(noticeText.slice(0, 120), requiredBalance);
     }
     check(final?.ordered, '已提交下单，需回读同一达人确认结果');
   });
@@ -477,7 +626,33 @@ export function readCommercialPreAudit(drawerText = '') {
   return { state: 'pending', headline, detail };
 }
 
-export function customerDeliveryRowState({ creator, clickConfirm = false, clickDetail = false } = {}) {
+export function readCustomerDeliveryAudits(drawerText = '') {
+  const lines = drawerText.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const sections = [
+    ['安全初审', /^审核通过$/],
+    ['内容审核', /^(?:内容审核已?通过|审核通过)(?:[，,。]|$)/],
+    ['风险剧目版权审核', /^审核通过$/],
+    ['巨量千川预审', /^预审通过(?:[，,。]|$)/],
+  ];
+  const optional = ['视频时长', '话题审核', '指定达人', '视频重复'];
+  const headings = new Set([...sections.map(([label]) => label), ...optional, '商业审核', '巨量千川品牌广告审核', '视频确认结果', '视频内容']);
+  const observed = [...sections, ...optional.filter(label => lines.includes(label)).map(label => [label, /^审核通过$/])]
+    .map(([label, passed]) => ({
+      label, passed,
+      headlines: lines.flatMap((line, index) =>
+        line === label && lines[index + 1] && !headings.has(lines[index + 1]) ? [lines[index + 1]] : []),
+    }));
+  const denied = observed.find(({ headlines }) => headlines.some(headline => /未通过|不通过|拒绝/.test(headline)));
+  if (denied) {
+    if (denied.label === '巨量千川预审') return readCommercialPreAudit(drawerText);
+    const headline = denied.headlines.find(text => /未通过|不通过|拒绝/.test(text));
+    return { state: 'rejected', headline, reason: `${denied.label}：${headline}` };
+  }
+  const pending = observed.find(({ passed, headlines }) => !headlines.length || !headlines.every(text => passed.test(text)));
+  return pending ? { state: 'pending', headline: pending.label } : { state: 'passed' };
+}
+
+export function customerDeliveryRowState({ creator, clickConfirm = false, clickDetail = false, expectedItemId } = {}) {
   const tables = [...document.querySelectorAll('.el-table')].filter(table => table.getClientRects().length > 0);
   const matches = [];
   for (const table of tables) {
@@ -498,10 +673,11 @@ export function customerDeliveryRowState({ creator, clickConfirm = false, clickD
   const { bodyRow, rightRow } = matches[0];
   const bodyText = (bodyRow?.innerText ?? '').replace(/\s+/g, ' ').trim();
   const rightText = (rightRow?.innerText ?? '').replace(/\s+/g, ' ').trim();
+  const itemId = bodyText.match(/视频\s*ID\s*[：:]?\s*(\d+)/i)?.[1] ?? null;
+  if (expectedItemId && itemId !== expectedItemId) return { found: true, state: 'work-changed' };
   if (clickDetail) {
     const detailBtn = [...(bodyRow?.querySelectorAll('button, a, span, [role="button"]') ?? [])]
       .find(el => el.innerText?.trim() === '查看详情' && el.getClientRects().length > 0);
-    const itemId = bodyText.match(/视频ID[：:]\s*(\d+)/)?.[1] ?? null;
     if (detailBtn) detailBtn.click();
     return { found: true, detailClicked: Boolean(detailBtn), itemId, bodyText };
   }
@@ -521,7 +697,7 @@ export function customerDeliveryRowState({ creator, clickConfirm = false, clickD
   return { found: true, state: 'other', bodyText };
 }
 
-async function inspectCustomerRowPreAudit(page, creator) {
+async function inspectCustomerRowAudits(page, creator, work) {
   await page.evaluate(() => {
     for (const closeBtn of document.querySelectorAll('.el-drawer__close-btn, .el-dialog__headerbtn')) {
       if (closeBtn.getClientRects().length > 0) closeBtn.click();
@@ -531,17 +707,17 @@ async function inspectCustomerRowPreAudit(page, creator) {
     .some(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审')),
   undefined, { timeout: 5000 }).catch(() => {});
   const opened = await page.evaluate(customerDeliveryRowState, { creator, clickDetail: true });
-  if (!opened?.found || !opened.detailClicked) return { state: 'unknown', headline: '', detail: '' };
-  const expectedItemId = opened.itemId ?? '';
+  if (!opened?.found || !opened.detailClicked || !opened.itemId) return { state: 'unknown', headline: '未能核对视频 ID' };
+  const expectedItemId = opened.itemId;
   await page.waitForFunction(itemId => [...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
     .some(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审') &&
-      (!itemId || el.innerText.includes(itemId))),
+      el.innerText.includes(itemId)),
   expectedItemId, { timeout: 8000 }).catch(() => {});
   if (typeof page.waitForTimeout === 'function') await page.waitForTimeout(200);
   const drawerText = await page.evaluate(itemId => {
     const drawer = [...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
       .find(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审') &&
-        (!itemId || el.innerText.includes(itemId)));
+        el.innerText.includes(itemId));
     return drawer?.innerText ?? '';
   }, expectedItemId);
   await page.evaluate(() => {
@@ -552,10 +728,16 @@ async function inspectCustomerRowPreAudit(page, creator) {
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="dialog"], .el-drawer, .el-dialog')]
     .some(el => el.getClientRects().length > 0 && el.innerText.includes('巨量千川预审')),
   undefined, { timeout: 5000 }).catch(() => {});
-  return readCommercialPreAudit(drawerText);
+  if (work?.itemId) {
+    if (String(work.itemId) !== expectedItemId) return { state: 'unknown', headline: '作品 ID 已变化' };
+  } else {
+    const uploaded = drawerText.match(/上传时间\s*[：:]?\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})/)?.[1];
+    if (!uploaded || uploaded !== work?.time?.slice(0, 16)) return { state: 'unknown', headline: '作品上传时间未核实' };
+  }
+  return { ...readCustomerDeliveryAudits(drawerText), itemId: expectedItemId };
 }
 
-export async function confirmCustomerTaskDeliveries(page, { taskId, creators = [] } = {}) {
+export async function confirmCustomerTaskDeliveries(page, { taskId, creators = [], works = new Map() } = {}) {
   check(/^\d+$/.test(taskId ?? ''), '客户确认视频需要完整的数字任务 ID');
   const uniqueCreators = [...new Set(creators.filter(Boolean))];
   const outcomes = new Map();
@@ -599,14 +781,13 @@ export async function confirmCustomerTaskDeliveries(page, { taskId, creators = [
       continue;
     }
 
-    // Gate: ALWAYS verify 商业审核 -> 巨量千川预审 === 预审通过 before confirming!
-    const preAudit = await inspectCustomerRowPreAudit(page, creator);
+    const preAudit = await inspectCustomerRowAudits(page, creator, works.get(creator));
     if (preAudit.state === 'rejected') {
       outcomes.set(creator, { status: 'commercial-rejected', reason: preAudit.reason });
       continue;
     }
     if (preAudit.state !== 'passed') {
-      outcomes.set(creator, { status: 'commercial-pending', headline: preAudit.headline });
+      outcomes.set(creator, { status: 'commercial-pending', headline: preAudit.headline, workVerified: Boolean(preAudit.itemId) });
       continue;
     }
 
@@ -615,7 +796,7 @@ export async function confirmCustomerTaskDeliveries(page, { taskId, creators = [
       continue;
     }
 
-    const rowState = await page.evaluate(customerDeliveryRowState, { creator, clickConfirm: true });
+    const rowState = await page.evaluate(customerDeliveryRowState, { creator, clickConfirm: true, expectedItemId: preAudit.itemId });
     if (rowState?.state !== 'pending-confirm' || !rowState.clicked) {
       outcomes.set(creator, { status: rowState?.state ?? 'other' });
       continue;

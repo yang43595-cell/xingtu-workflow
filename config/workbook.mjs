@@ -3,6 +3,7 @@ import { getBrandConfig } from './brand.mjs';
 const brand = getBrandConfig();
 export const workbookToken = brand.workbook.token;
 export const feishuProfile = brand.workbook.feishuProfile ?? '';
+export const allowUnprotectedWriteback = brand.workbook.allowUnprotectedWriteback === true;
 export const shareTasksAcrossSheets = brand.workbook.shareTasksAcrossSheets !== false;
 export const sheets = Object.freeze(Object.fromEntries(
   Object.entries(brand.categories ?? {})

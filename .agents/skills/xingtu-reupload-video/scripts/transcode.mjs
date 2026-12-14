@@ -91,6 +91,7 @@ export function selectCutSegments(probe, detectedCuts = [], {
   maxCuts = 6,
   minGapSec = 3.5,
   minScore = 13,
+  attemptIndex = 0,
 } = {}) {
   const endBound = Number((probe.duration - tailSec).toFixed(4));
   check(endBound - headSec >= 1.5, `裁切后剩余时长不足（原长 ${probe.duration}s）`);
@@ -113,7 +114,8 @@ export function selectCutSegments(probe, detectedCuts = [], {
     .sort((a, b) => b.score - a.score);
 
   const picked = [];
-  for (const candidate of eligible) {
+  const offset = eligible.length ? attemptIndex % eligible.length : 0;
+  for (const candidate of [...eligible.slice(offset), ...eligible.slice(0, offset)]) {
     if (picked.length >= maxCuts) break;
     if (picked.every(existing => Math.abs(existing.time - candidate.time) >= minGapSec)) {
       picked.push(candidate);
@@ -157,14 +159,25 @@ export function selectCutSegments(probe, detectedCuts = [], {
 }
 
 export function buildTranscodePlan(probe, {
-  trimHeadFrames = 0,
-  trimTailFrames = 0,
-  dropCutFrames = 0,
+  dedup = false,
+  attemptIndex = 0,
+  trimHeadFrames,
+  trimTailFrames,
+  dropCutFrames = dedup ? 3 + attemptIndex % 2 : 0,
   maxCuts = 6,
   detectedCuts = [],
-  dedup = false,
   encoder = 'h264_videotoolbox',
 } = {}) {
+  check(Number.isSafeInteger(attemptIndex) && attemptIndex >= 0, '重传尝试序号须为非负整数');
+  // Bound the default cuts so repeated attempts also work on short clips.
+  const availableFrames = Math.max(0, Math.floor((probe.duration - 1.51) * probe.fps));
+  const headOffset = attemptIndex % 17;
+  const tailOffset = (attemptIndex % 17 + Math.floor(attemptIndex / 17)) % 17;
+  const defaultHead = Math.min(8 + 3 * headOffset, Math.floor(availableFrames / 2));
+  trimHeadFrames ??= dedup ? defaultHead : 0;
+  trimTailFrames ??= dedup ? Math.min(10 + 3 * tailOffset, Math.max(0, availableFrames - trimHeadFrames)) : 0;
+  const cropRatio = dedup ? Number((0.984 - (attemptIndex % 7) * 0.002).toFixed(3)) : null;
+
   check(Number.isInteger(trimHeadFrames) && trimHeadFrames >= 0 && trimHeadFrames <= 600, '开头裁切帧数须在 0~600 之间');
   check(Number.isInteger(trimTailFrames) && trimTailFrames >= 0 && trimTailFrames <= 600, '结尾裁切帧数须在 0~600 之间');
   check(Number.isInteger(dropCutFrames) && dropCutFrames >= 0 && dropCutFrames <= 30, '每个切镜点抽帧数须在 0~30 之间');
@@ -176,6 +189,7 @@ export function buildTranscodePlan(probe, {
     tailSec,
     dropCutFrames,
     maxCuts,
+    attemptIndex,
   });
 
   const outWidth = probe.width % 2 === 0 ? probe.width : probe.width - 1;
@@ -184,7 +198,7 @@ export function buildTranscodePlan(probe, {
   const videoFilters = [];
   if (dedup) {
     videoFilters.push(
-      `crop=trunc(iw*0.984/2)*2:trunc(ih*0.984/2)*2`,
+      `crop=trunc(iw*${cropRatio}/2)*2:trunc(ih*${cropRatio}/2)*2`,
       `scale=${outWidth}:${outHeight}:flags=lanczos`,
       `setsar=1`,
       `eq=brightness=0.006:contrast=1.012:saturation=1.015`,
@@ -282,6 +296,8 @@ export function buildTranscodePlan(probe, {
     targetBitrateKbps,
     encoder,
     dedup,
+    attemptIndex,
+    cropRatio,
     trimHeadFrames,
     trimTailFrames,
     dropCutFrames,
@@ -292,14 +308,7 @@ export function buildTranscodePlan(probe, {
 export async function transcodeStagedVideo(inputPath, videoId, options = {}, {
   ffmpegBin = executable('ffmpeg'),
 } = {}) {
-  const {
-    dedup = false,
-    trimHeadFrames = dedup ? 8 : 0,
-    trimTailFrames = dedup ? 10 : 0,
-    dropCutFrames = dedup ? 3 : 0,
-    maxCuts = 6,
-  } = options;
-
+  const dropCutFrames = options.dropCutFrames ?? (options.dedup ? 3 : 0);
   const beforeProbe = await probeMediaWithFfmpeg(inputPath, ffmpegBin);
   const detectedCuts = dropCutFrames > 0
     ? await detectSceneCuts(inputPath, { ffmpegBin })
@@ -311,15 +320,7 @@ export async function transcodeStagedVideo(inputPath, videoId, options = {}, {
   let usedPlan;
   try {
     for (const encoder of ['h264_videotoolbox', 'libx264']) {
-      const plan = buildTranscodePlan(beforeProbe, {
-        trimHeadFrames,
-        trimTailFrames,
-        dropCutFrames,
-        maxCuts,
-        detectedCuts,
-        dedup,
-        encoder,
-      });
+      const plan = buildTranscodePlan(beforeProbe, { ...options, detectedCuts, encoder });
       const cliArgs = plan.args.map(token =>
         token === '__INPUT__' ? inputPath : token === '__OUTPUT__' ? outputPath : token,
       );

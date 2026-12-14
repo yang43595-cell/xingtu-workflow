@@ -7,8 +7,8 @@ import { runInNewContext } from 'node:vm';
 import { createWorkflow, isLocallyCreatedTask, readOrderPageState, readPublicationReceipts } from './workflow.mjs';
 import { createOrderBrowserSession, runFromSheet } from './run-from-sheet.mjs';
 import { videoFramesMatch } from './draft-media.mjs';
-import { matchReviewWork, observeCreatorWorks, openUpload, prepareCreatorVideo, publishCreatorVideo, readCreatorOrderSnapshot, waitForPreview } from './creator-post.mjs';
-import { auditPublicationReview, auditPublicationReviewBatch, isConfirmedTerminalAudit } from './publication-review.mjs';
+import { matchPublishedReplacement, creatorWorkStatus, matchLegacyPendingReview, matchReviewWork, observeCreatorWorks, openUpload, prepareCreatorVideo, publishCreatorVideo, readCreatorOrderSnapshot, waitForPreview } from './creator-post.mjs';
+import { auditPublicationReview, auditPublicationReviewBatch, collectDuePublicationReviews, isConfirmedTerminalAudit, runPublicationReviewCycle, withPublicationReviewLock } from './publication-review.mjs';
 import { enrollmentOpeningTime } from './.agents/skills/xingtu-apply-as-creator/scripts/apply.mjs';
 import { prepareWithInvitationRecovery } from './.agents/skills/xingtu-assign-creator/scripts/assign.mjs';
 import { findOrderRow, orderRow } from './customer-actions.mjs';
@@ -480,6 +480,18 @@ test('审核复查等到拿到拒绝原因才更新同单飞书状态，更新�
   await auditPublicationReview(options);
   assert.deepEqual(calls, [{ taskId, orderId, reason }]);
 
+  const recovered = await auditPublicationReview({
+    ...options,
+    target: { row: row.row, sheetId: row.sheetId },
+    inspect: async () => ({ status: '视频待发布' }),
+    writeReviewed: (_identity, review) => {
+      assert.deepEqual(review, { taskId, orderId, status: '已投稿' });
+      row.status = review.status;
+      return row;
+    },
+  });
+  assert.equal(recovered.tableStatus, '已投稿');
+
   // 默认巡检路径创建独立 星图巡检-* 临时空间，无论成败都在 finally 彻底销毁
   const spaceEvents = [];
   const openOrder = async (name, parent, { create }) => {
@@ -739,7 +751,8 @@ container
 test('作品列表先出现空壳，等待到已投稿作品出现再解析', async () => {
   const works = [{ caption: '同单作品', status: '平台审核中', orderIds: [] }];
   let reads = 0;
-  const result = await observeCreatorWorks({ evaluate: async () => ++reads < 3 ? [] : works }, 100, 2);
+  const raw = [{ caption: '同单作品', statusNodes: ['平台审核中'], cardText: '平台审核中', orderIds: [] }];
+  const result = await observeCreatorWorks({ evaluate: async () => ++reads < 3 ? [] : raw }, 100, 2);
   assert.deepEqual(result, works);
   assert.equal(reads, 3);
 });
@@ -1469,7 +1482,7 @@ test('投稿回执按简介识别空标题作品，旁边作品状态不能回�
 test('投稿编辑器清空旧标题，逐个确认 Sheet2 话题并阻止纯文本话题通过', async () => {
   const sheetCopy = '一段超出原作品标题栏限制的 Sheet2 文案，原文放进简介。#清洁#护肤';
   const context = { taskTitle: title, orderId, sheetCopy };
-  const makePage = applyTopic => {
+  const makePage = (applyTopic, rejectsDescriptionFill = false) => {
     let description = sheetCopy;
     let titleValue = sheetCopy.slice(0, 30);
     const selections = [];
@@ -1497,9 +1510,13 @@ test('投稿编辑器清空旧标题，逐个确认 Sheet2 话题并阻止纯文
       },
       fill: async (selector, value) => {
         if (selector.startsWith('input')) titleValue = value;
+        else if (rejectsDescriptionFill) throw new Error('page.fill did not accept the text');
         else description = value;
       },
-      press: async () => {},
+      click: async () => {},
+      press: async (_selector, key) => {
+        if (key === 'Backspace') description = '';
+      },
       keyboard: {
         type: async text => { description += text; },
         insertText: async text => { description += text; },
@@ -1516,6 +1533,11 @@ test('投稿编辑器清空旧标题，逐个确认 Sheet2 话题并阻止纯文
   assert.deepEqual(successful.selections, prepared.topics);
   await prepareVerifiedEditor(successful.page, context);
   assert.equal(successful.selections.length, 2);
+
+  const keyboardFallback = makePage(true, true);
+  const recovered = await prepareVerifiedEditor(keyboardFallback.page, context);
+  assert.equal(recovered.description, prepared.description);
+  assert.deepEqual(recovered.topics, prepared.topics);
 
   const overLimit = makePage(true);
   const expectedCaption = '正文 #清洁 #护肤 #油皮 #面膜 #保湿，结尾';
@@ -2290,6 +2312,73 @@ test('抖音点击发布确认后立即释放达人发布互斥锁，不把星�
     'mutex-exit',
     'detail-reload:inMutex=false',
   ]);
+});
+
+test('作品描述位于封面前时复用已加载的两张封面卡片并继续发布', async () => {
+  const sheetCopy = '封面字段顺序变化测试 #护肤';
+  const detailUrl = submissionUrl(taskId).href;
+  const orderUrl = `https://creator.douyin.com/creator-micro/content/post/video?order_id=${orderId}`;
+  const editor = editorReceipt(sheetCopy, orderId, title);
+  const previews = [
+    ['竖封面3:4', 788, 1051, ''],
+    ['横封面4:3', 788, 590, '封面不佳'],
+  ].map(([ratio, naturalWidth, naturalHeight, warning]) => ({
+    innerText: `${ratio}\n${warning}\n编辑封面`,
+    getClientRects: () => [{}],
+    querySelector: selector => selector.includes('cover-tip') ? { textContent: ratio } : {
+      naturalWidth, naturalHeight, currentSrc: 'https://creator.douyin.com/cover.jpg', getClientRects: () => [{}],
+    },
+  }));
+  let published = false;
+  const detail = {
+    label: 'p2',
+    url: async () => detailUrl,
+    reload: async () => {},
+    waitForFunction: async () => true,
+    evaluate: async () => true,
+    snapshot: async () => published ? [
+      `text "${editor.caption}"`, 'text "2026-12-10 16:24:00"', 'text "平台审核中"',
+    ].join('\n') : 'root',
+  };
+  const upload = {
+    label: 'p3',
+    url: async () => published ? 'https://creator.douyin.com/creator-micro/content/manage' : orderUrl,
+    snapshot: async () => [
+      '星图任务', creator, `text "任务：${title}"`, 'text "作品描述"', 'text "设置封面"',
+      'image', 'text "竖封面3:4"', 'image', 'text "封面不佳"', 'text "横封面4:3"',
+      'text "自主声明"', 'text "无需添加自主声明"',
+    ].join('\n'),
+    evaluate: async fn => {
+      if (fn.name === 'editorState') {
+        return { title: '', description: editor.caption, topics: editor.topics,
+          duration: editor.duration, width: editor.width, height: editor.height };
+      }
+      if (fn.name !== 'readCoverCards') return true;
+      const originalDocument = globalThis.document;
+      try {
+        globalThis.document = { querySelectorAll: () => previews };
+        return fn();
+      } finally {
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
+      }
+    },
+    waitForFunction: async () => true,
+    click: async (_selector, { label }) => {
+      assert.equal(label, '发布该单抖音作品');
+      published = true;
+    },
+  };
+  const tabs = [{ label: 'p2', url: detailUrl }, { label: 'p3', url: orderUrl }];
+  const result = await publishCreatorVideo({
+    tabs: async () => tabs, recoverTabs: async matches => tabs.filter(matches),
+    page: label => label === 'p2' ? detail : upload,
+  }, {
+    taskId, taskTitle: title, orderId, videoId, editorPage: 'p3', editor, creator, category: '抛光',
+    videoTitle: { title: sheetCopy }, declaration: 'none',
+  }, { commit: true, beforeCommit: async () => {}, saveEditor: async () => {} });
+  assert.equal(result.platformStatus, '平台审核中');
+  assert.deepEqual(result.issues, ['平台提示封面不佳']);
 });
 
 test('本机刚创建并分发的全新「已有星图」任务跳过达人端 6 秒初查，外部任务仍保留初查', async context => {
@@ -3285,6 +3374,101 @@ test('auditPublicationReviewBatch 对客户确认中订单自动在客户空间�
   }
 });
 
+test('客户确认要求内容和千川预审通过，品牌广告审核不作为门槛', async () => {
+  const { readCustomerDeliveryAudits } = await import('./customer-actions.mjs');
+  const passed = [
+    '内容审核', '安全初审', '审核通过',
+    '内容审核', '内容审核已通过，可以发布作品至抖音',
+    '风险剧目版权审核', '审核通过',
+    '商业审核', '巨量千川预审', '预审通过',
+    '巨量千川品牌广告审核', '广告预审通过，客户可推送至巨量千川广告平台进行投放',
+    '视频确认结果',
+  ].join('\n');
+  assert.equal(readCustomerDeliveryAudits(passed).state, 'passed');
+  assert.equal(readCustomerDeliveryAudits(passed.replace('广告预审通过，客户可推送至巨量千川广告平台进行投放', '审核中')).state, 'passed');
+  assert.equal(readCustomerDeliveryAudits(passed.replace(/巨量千川品牌广告审核\n[^\n]+\n/, '')).state, 'passed');
+  assert.equal(readCustomerDeliveryAudits(passed.replace('广告预审通过，客户可推送至巨量千川广告平台进行投放', '广告审核未通过')).state, 'passed');
+  assert.equal(readCustomerDeliveryAudits(passed.replace('巨量千川预审\n预审通过', '巨量千川预审\n预审未通过')).state, 'rejected');
+  assert.equal(readCustomerDeliveryAudits(passed.replace('巨量千川预审\n预审通过', '巨量千川预审\n审核中')).state, 'pending');
+  assert.equal(readCustomerDeliveryAudits(passed.replace('内容审核已通过，可以发布作品至抖音', '申诉审核未通过，请修改您的视频')).state, 'rejected');
+});
+
+test('品牌审核红标不覆盖待客户确认或已公示，也不覆盖平台卡审拒绝', () => {
+  assert.equal(creatorWorkStatus(['审核未通过', '客户确认中']), '客户确认中');
+  assert.equal(creatorWorkStatus(['审核未通过'], '审核未通过 审核失败原因\n客户确认中'), '客户确认中');
+  assert.equal(creatorWorkStatus(['审核未通过', '结果公示中']), '结果公示中');
+  assert.equal(creatorWorkStatus(['审核未通过', '平台审核拒绝']), '平台审核拒绝');
+  assert.equal(creatorWorkStatus(['审核未通过']), '审核未通过');
+});
+
+test('独立巡检与下单锁并行，重复巡检只启动一个', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'xingtu-audit-lock-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, 'sheet-trigger.json.worker'), JSON.stringify({ pid: process.pid, role: 'batch' }));
+  assert.equal(await withPublicationReviewLock(async () => {
+    assert.ok((await withPublicationReviewLock(() => assert.fail('重复巡检'), directory)).skipped);
+    return 'ran';
+  }, directory), 'ran');
+  assert.equal(await withPublicationReviewLock(() => 'ran again', directory), 'ran again');
+});
+
+test('定时巡检跳过公示和已有卡审结果，只恢复有新版回执的拒绝单', () => {
+  const rows = ['已投稿', '结果公示中', '被拒绝（同一版本）', '被拒绝（旧版本）', '已结束']
+    .map((status, index) => ({
+      sheetId: '957fc5', row: index + 2, sequence: index + 1, category: '抛光',
+      videoId: String(1000330000 + index), name: `片${index}`, publicationMode: '已有星图',
+      orderId: String(1100 + index), taskId: String(1200 + index), status,
+    }));
+  const reuploaded = rows[3];
+  const itemId = '1300';
+  const receipt = {
+    videoId: reuploaded.videoId, creator, taskId: reuploaded.taskId, orderId: reuploaded.orderId,
+    itemId, workPublishedAt: '2026-12-11 10:00:00',
+  };
+  const records = [{
+    identity: reuploaded, publication: { receipt },
+    reuploadHistory: [{ awemeId: itemId, publishedAt: receipt.workPublishedAt }],
+  }];
+  const checks = {
+    '957fc5:1100': { nextAt: 9_999_999 },
+    '957fc5:1103': { reuploadItemId: itemId },
+  };
+  const pending = collectDuePublicationReviews(records, rows, checks, 1_000, { cycle: true });
+  assert.deepEqual(pending.map(entry => entry.row.row).sort(), [2, 5]);
+  assert.equal(pending.find(entry => entry.row.row === 5).alreadyRejected, false);
+  assert.deepEqual(collectDuePublicationReviews(records, rows, {
+    ...checks, '957fc5:1103': { rejected: true, workTime: receipt.workPublishedAt },
+  }, 1_000, { cycle: true }).map(entry => entry.row.row), [2]);
+});
+
+test('旧回执只能把未绑定的单卡交给客户侧核对作品 ID', () => {
+  const card = { caption: '作品', time: '2026-12-10 10:00:00', status: '客户确认中', orderIds: [] };
+  const receipt = { itemId: '7716000', orderId: '7716001' };
+  assert.equal(matchLegacyPendingReview([card], receipt, true)?.verifyCustomerItem, true);
+  assert.equal(matchLegacyPendingReview([card], { orderId: receipt.orderId }, true), null);
+  assert.equal(matchLegacyPendingReview([card], receipt, false), null);
+  assert.equal(matchLegacyPendingReview([card, card], receipt, true), null);
+  assert.equal(matchLegacyPendingReview([{ ...card, orderIds: ['other'] }], receipt, true), null);
+  assert.equal(matchLegacyPendingReview([{ ...card, status: '平台审核拒绝' }], receipt, true), null);
+});
+
+test('定时巡检以六单为一批扫完同一轮，失败批次最后重试', async () => {
+  const keys = Array.from({ length: 14 }, (_, index) => String(index));
+  const batches = [];
+  const result = await runPublicationReviewCycle({
+    listKeys: () => keys,
+    runBatch: batch => {
+      batches.push(batch);
+      if (batches.length === 1) throw new Error('browser timeout');
+      return { checked: batch.length };
+    },
+  });
+  assert.deepEqual(batches.map(batch => batch.length), [6, 6, 2, 6]);
+  assert.deepEqual(batches.slice(0, 3).flat(), keys);
+  assert.equal(result.checked, 14);
+  assert.equal(result.remaining, 0);
+});
+
 test('readCommercialPreAudit 与 auditPublicationReviewBatch 拦截千川预审未通过订单并回写被拒绝原因', async () => {
   const { readCommercialPreAudit } = await import('./customer-actions.mjs');
   const rejectedParsed = readCommercialPreAudit(
@@ -3328,4 +3512,16 @@ test('readCommercialPreAudit 与 auditPublicationReviewBatch 拦截千川预审�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('同文案旧版拒审新版公示仅认领可信原单，冲突或版本不明留待核对', () => {
+  const editor = { orderId, caption: '同单作品 #软膜' };
+  const old = { caption: editor.caption, time: '2026-12-12 08:54:13', status: '平台审核拒绝' };
+  const current = { caption: '同单作品  #软膜', time: '2026-12-12 13:52:43', status: '结果公示中' };
+  assert.equal(matchPublishedReplacement([old, current], editor, orderId).time, current.time);
+  for (const change of [{ orderIds: ['other'] }, { time: old.time }, { status: '平台审核中' }, { caption: '另一作品' }]) {
+    assert.equal(matchPublishedReplacement([old, { ...current, ...change }], editor, orderId), null);
+  }
+  assert.equal(matchPublishedReplacement([old, current], editor, 'other'), null);
+  assert.equal(matchPublishedReplacement([{ ...old, status: '已发布' }, current], editor, orderId), null);
 });

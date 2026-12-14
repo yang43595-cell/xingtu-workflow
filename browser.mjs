@@ -299,8 +299,16 @@ export async function draftFingerprint(page) {
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
+export function isLoggedOutXingtuTab(value) {
+  const url = URL.parse(value);
+  if (!url) return false;
+  return url.hostname === 'sso.oceanengine.com' ||
+    (url.origin === xingtuOrigin && url.pathname === '/' && url.searchParams.has('redirect_uri'));
+}
+
 function transientOrderPage(tab) {
   if (tab.url === 'about:blank') return true;
+  if (isLoggedOutXingtuTab(tab.url)) return true;
   const url = URL.parse(tab.url);
   if (url?.origin === redMagicOrigin) return [redMagicListPath, redMagicDetailPath].includes(url.pathname);
   if (url?.origin !== xingtuOrigin) return false;
@@ -380,7 +388,8 @@ export async function closeCompletedOrderPages(task, name, { completed, active, 
       (creatorOrders.has(orderId) || !orderId && oldEditors.has(tab.label) && url.searchParams.get('enter_from') === 'draft');
     const postedEditorRedirect = url?.origin === 'https://creator.douyin.com' && url.pathname === '/creator-micro/content/manage' &&
       oldEditors.has(tab.label);
-    if (oldTaskList || oldSourceView || detail || editor || postedEditorRedirect) {
+    const loggedOutLanding = isLoggedOutXingtuTab(tab.url);
+    if (oldTaskList || oldSourceView || detail || editor || postedEditorRedirect || loggedOutLanding) {
       return true;
     }
     // An idle, agent-created task detail can be reopened by ID. Preserve every
@@ -449,6 +458,7 @@ export function orderPages(task, onPageAction) {
     return managed;
   }
   return {
+    spaceName: task.name,
     async newPage() {
       return remember(await task.newPage());
     },
@@ -682,7 +692,18 @@ export async function readCustomerTask(page, expectedTitle, expectedId) {
   return { taskId, title: expectedTitle, contents };
 }
 
+export function creatorLoginError(account, platform = '巨量星图') {
+  const label = account ? `「${account}」` : '当前品类';
+  return Object.assign(
+    new Error(`已暂停｜星图达人账号${label}${platform}登录已失效，请在 Ego Lite 对应达人空间重新登录`),
+    { code: 'XINGTU_CREATOR_LOGIN_REQUIRED' },
+  );
+}
+
 export async function readCreatorTask(page, taskId, title, account = creatorName, timeout = visible.timeout) {
+  if (typeof page.url === 'function' && isLoggedOutXingtuTab(await page.url())) {
+    throw creatorLoginError(account, '巨量星图');
+  }
   const identity = ({ taskId, title, account }) => {
     const text = document.body?.innerText ?? '';
     const lines = text.split('\n').map(line => line.trim());
@@ -691,7 +712,14 @@ export async function readCreatorTask(page, taskId, title, account = creatorName
       new RegExp(`任务ID\\s*[：:]?\\s*${taskId}(?!\\d)`).test(text);
   };
   const target = { taskId, title, account };
-  await page.waitForFunction(identity, target, { timeout });
+  try {
+    await page.waitForFunction(identity, target, { timeout });
+  } catch (error) {
+    if (typeof page.url === 'function' && isLoggedOutXingtuTab(await page.url())) {
+      throw creatorLoginError(account, '巨量星图');
+    }
+    throw error;
+  }
   const verified = await page.evaluate(identity, target);
   check(hasPath(await page.url(), xingtuOrigin, creatorDetailPath + taskId) && verified,
     '达人详情的账号、任务名或任务 ID 与本单不符');
@@ -699,10 +727,12 @@ export async function readCreatorTask(page, taskId, title, account = creatorName
 
 export async function openCreatorTask(task, taskId, taskTitle, account = creatorName, timeout = visible.timeout) {
   const url = submissionUrl(taskId);
-  // A retry can read its original agent-created detail page without consuming a new tab.
-  await task.recoverTabs?.(tab => tab.openedBy === 'agent' && hasPath(tab.url, url.origin, url.pathname));
-  const page = await openDetail(task, url, tab => ['任务大厅 - 巨量星图', '任务列表 - 巨量星图'].includes(tab.title) &&
-    URL.parse(tab.url)?.origin === xingtuOrigin);
+  // A retry can read its original agent-created detail page (or logged-out redirect tab) without consuming a new tab.
+  await task.recoverTabs?.(tab => tab.openedBy === 'agent' &&
+    (hasPath(tab.url, url.origin, url.pathname) || isLoggedOutXingtuTab(tab.url)));
+  const page = await openDetail(task, url, tab =>
+    isLoggedOutXingtuTab(tab.url) ||
+    (['任务大厅 - 巨量星图', '任务列表 - 巨量星图'].includes(tab.title) && URL.parse(tab.url)?.origin === xingtuOrigin));
   await readCreatorTask(page, taskId, taskTitle, account, timeout);
   return page;
 }
